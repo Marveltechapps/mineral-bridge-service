@@ -1,4 +1,5 @@
 import { conflict, notFound, unprocessable } from '../../common/errors/app-error.js';
+import { validateSellerPayout } from './seller-payout.js';
 import { toGrams } from '../../common/utils/quantity.js';
 import { OrderModel } from '../../models/order.model.js';
 import { ShipmentModel } from '../../models/contract-lc.model.js';
@@ -276,6 +277,15 @@ export const v2LifecycleService = {
     const order = await loadOwnedOrder(userId, ref);
     assertOrderVersion(order, body.version);
     assertCurrent(workflowStateFromOrder(order), 'form');
+    const slotDate = String(body.inspectionSlot?.date || '').trim();
+    const slotTime = String(body.inspectionSlot?.time || '').trim();
+    const slotAddress = String(body.inspectionSlot?.address || '').trim();
+    const slotErrors: Record<string, string> = {};
+    if (!slotDate) slotErrors.date = 'Choose an inspection date';
+    if (!slotTime) slotErrors.time = 'Choose a time';
+    if (slotAddress.length < 5) slotErrors.address = 'Inspection location is required';
+    if (Object.keys(slotErrors).length) throw unprocessable('Check the inspection slot.', slotErrors);
+    const payout = validateSellerPayout(body.payout);
     const actor = { kind: 'customer' as const, id: userId };
     // Advance to formOk, then auto-schedule inspection from the seller's preferred slot (BUG-014).
     const afterForm = await casAdvanceOrder({
@@ -285,7 +295,13 @@ export const v2LifecycleService = {
       note: 'Seller confirmation form submitted',
       version: body.version,
       clearHold: true,
-      extraSet: { sellerForm: { payout: body.payout, inspectionSlot: body.inspectionSlot, confirmedAt: new Date() } },
+      extraSet: {
+        sellerForm: {
+          payout,
+          inspectionSlot: { date: slotDate, time: slotTime, address: slotAddress },
+          confirmedAt: new Date(),
+        },
+      },
     });
     await InspectionModel.create({
       orderId: order._id,

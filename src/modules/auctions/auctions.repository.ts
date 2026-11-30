@@ -28,6 +28,12 @@ export const auctionsRepository = {
   findBidByKey: (auctionId: string, bidderId: string, key: string) =>
     BidModel.findOne({ auctionId, bidderId, idempotencyKey: key }).lean<IBid>(),
 
+  /** Highest accepted bid. Equal amounts go to the earliest accepted bid (lowest seq). */
+  highestValidBid: (auctionId: string) =>
+    BidModel.findOne({ auctionId }).sort({ amountMinor: -1, seq: 1, placedAt: 1 }).lean<IBid>(),
+
+  bidderIds: (auctionId: string) => BidModel.distinct('bidderId', { auctionId }),
+
   async listBids(auctionId: string, skip: number, limit: number) {
     const [rows, total] = await Promise.all([
       BidModel.find({ auctionId }).sort({ seq: -1 }).skip(skip).limit(limit).lean<IBid[]>(),

@@ -1,4 +1,5 @@
 import { mobileMoney, webMoney } from '../common/utils/currency.js';
+import { sameActorId } from '../modules/auctions/auction-ids.js';
 import type { HubEvent } from './auction-hub.js';
 import type { WsChannelKind, WsClient } from './ws-auth.js';
 
@@ -30,23 +31,26 @@ export function mapEvent(kind: WsChannelKind, client: WsClient, viewerId: string
 
   if (kind === 'auction') {
     switch (e.event) {
-      case 'bid.placed':
+      case 'bid.placed': {
+        const yours = sameActorId(d.bidderId, viewerId);
+        const placed = {
+          bid: { id: d.bidId, bidderLabel: d.bidderLabel, amount: money(client, d.amountMinor, d.currency), placedAt: d.placedAt, isYours: yours },
+          highestBid: money(client, d.highestMinor, d.currency),
+          bidCount: d.bidCount,
+          reserveMet: d.reserveMet,
+          version: d.version,
+        };
         return client === 'mobile'
-          ? out('bid.placed', {
-              bid: { id: d.bidId, bidderLabel: d.bidderLabel, amount: money(client, d.amountMinor, d.currency), placedAt: d.placedAt, isYours: d.bidderId === viewerId },
-              highestBid: money(client, d.highestMinor, d.currency),
-              bidCount: d.bidCount,
-              reserveMet: d.reserveMet,
-              version: d.version,
-            })
+          ? out('bid.placed', placed)
           : out('bid.placed', {
+              ...placed,
               bidId: d.bidId,
-              amount: money(client, d.amountMinor, d.currency),
+              amount: placed.bid.amount,
               bidderLabel: d.bidderLabel,
               placedAt: d.placedAt,
-              bidCount: d.bidCount,
               minimumNextBid: money(client, d.minimumNextMinor, d.currency),
             });
+      }
       case 'bidder.outbid':
         return client === 'mobile'
           ? out('bidder.outbid', { auctionId: d.auctionId, auctionName: d.auctionName, newHighestBid: money(client, d.newHighestMinor, d.currency), closesAt: d.closesAt, yourBid: money(client, d.yourBidMinor, d.currency) })
@@ -56,14 +60,11 @@ export function mapEvent(kind: WsChannelKind, client: WsClient, viewerId: string
       case 'auction.closing':
         return client === 'web' ? out('auction.closing', { secondsRemaining: d.secondsRemaining }) : [];
       case 'auction.closed': {
-        const won = d.winnerId === viewerId;
+        const won = d.result === 'sold' && sameActorId(d.winnerId, viewerId);
         const winning = d.winningMinor == null ? null : money(client, d.winningMinor, d.currency);
-        if (client === 'mobile') {
-          const outcome = d.result === 'sold' ? (won ? 'won' : 'lost') : 'reserve_not_met';
-          return out('auction.closed', { outcome, winningBid: winning, yourBid: won ? winning : null });
-        }
-        const outcome = d.result === 'sold' ? (won ? 'won' : 'lost') : 'unsold';
-        return out('auction.closed', { finalBid: winning, outcome, settlementOrderId: won ? d.settlementOrderId ?? null : null });
+        const outcome = d.result === 'sold' ? (won ? 'won' : 'lost') : d.result === 'no_bids' ? 'no_bids' : 'reserve_not_met';
+        const data = { outcome, winningBid: winning, yourBid: won ? winning : null, finalBid: winning, settlementOrderId: won ? d.settlementOrderId ?? null : null };
+        return out('auction.closed', data);
       }
       default:
         return [];

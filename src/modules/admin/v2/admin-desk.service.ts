@@ -169,19 +169,35 @@ export async function uploadDocument(input: {
 }
 
 export async function downloadDocument(number: string) {
-  const doc = await IssuedDocumentModel.findOne({ number }).lean();
+  const doc = await IssuedDocumentModel.findOne({ number }).sort({ version: -1 }).lean();
   if (!doc) throw notFound('document/not-available', 'Document not found');
-  if (!doc.fileId) throw notFound('document/no-file', 'This document has no stored file.');
-  const file = await FileModel.findById(doc.fileId).lean();
-  if (!file || !file.bytes) throw notFound('document/no-file', 'The stored file is missing.');
-  const data = await readFile(absoluteStoragePath(file.storageKey));
+  if (doc.fileId) {
+    const file = await FileModel.findById(doc.fileId).lean();
+    if (file?.bytes && file.storageKey) {
+      try {
+        const data = await readFile(absoluteStoragePath(file.storageKey));
+        return {
+          number: doc.number,
+          fileId: file._id,
+          filename: file.filename,
+          contentType: file.contentType,
+          bytes: data.length,
+          contentBase64: data.toString('base64'),
+        };
+      } catch {
+        // The file record exists but the bytes are gone. Fall through to the rendered document.
+      }
+    }
+  }
+  const rendered = await v2DocumentsService.getByNumber({ number: doc.number, staff: true, format: 'pdf' });
+  if (rendered.kind !== 'pdf') throw notFound('document/no-file', 'This document has no stored file.');
   return {
     number: doc.number,
-    fileId: file._id,
-    filename: file.filename,
-    contentType: file.contentType,
-    bytes: data.length,
-    contentBase64: data.toString('base64'),
+    fileId: doc.fileId || '',
+    filename: rendered.filename,
+    contentType: 'application/pdf',
+    bytes: rendered.buffer.length,
+    contentBase64: rendered.buffer.toString('base64'),
   };
 }
 
@@ -236,14 +252,50 @@ export async function removePartner(partnerId: string, staff: DeskStaff) {
   return { partnerId, deleted: true };
 }
 
-export async function updateShipment(reference: string, input: { status?: ShipmentStatus; location?: string; note?: string }, staff: DeskStaff) {
+const SHIP_MODES = ['road', 'rail', 'sea', 'air'] as const;
+
+export async function updateShipment(reference: string, input: {
+  status?: ShipmentStatus;
+  location?: string;
+  note?: string;
+  partner?: string;
+  mode?: string;
+  contact?: string;
+  from?: string;
+  to?: string;
+}, staff: DeskStaff) {
   const shipment = await ShipmentModel.findOne({ $or: [{ reference }, { _id: reference }] });
   if (!shipment) throw notFound('shipment/not-found', 'Shipment not found');
+  const order = shipment.orderId
+    ? await OrderModel.findById(shipment.orderId).select('status workflow').lean()
+    : null;
+  const step = order?.workflow?.stepKey || '';
+  const closed = order?.status === 'completed' || order?.status === 'cancelled' || order?.status === 'rejected'
+    || step === 'done' || step === 'received';
+  const delivered = shipment.status === 'delivered' || shipment.status === 'received_at_vault';
+  if (closed || delivered) {
+    throw conflict('shipment/closed', 'This shipment cannot be changed after the order is complete.');
+  }
   if (input.status && !SHIPMENT_STATUSES.includes(input.status)) {
     throw unprocessable('Unknown shipment status.', { status: 'Invalid' });
   }
   if (input.status) shipment.status = input.status;
   if (input.location) shipment.currentLocation = input.location;
+  if (input.partner?.trim()) {
+    const partner = await Partner.findOne({ name: input.partner.trim(), status: { $ne: 'suspended' } }).lean();
+    if (!partner) throw unprocessable('Choose an active logistics partner.', { partner: 'Unknown' });
+    shipment.partnerId = partner.partnerId;
+  }
+  if (input.mode?.trim()) {
+    const mode = input.mode.trim().toLowerCase().split(/[,\s]+/)[0] || '';
+    if (!SHIP_MODES.includes(mode as typeof SHIP_MODES[number])) {
+      throw unprocessable('Choose road, rail, sea, or air.', { mode: 'Invalid' });
+    }
+    shipment.mode = [mode as typeof SHIP_MODES[number]];
+  }
+  if (input.contact != null) shipment.contact = input.contact.trim();
+  if (input.from?.trim()) shipment.pickup = { ...(shipment.pickup ?? {}), address: input.from.trim() };
+  if (input.to?.trim()) shipment.route = { ...(shipment.route ?? {}), toPort: input.to.trim() };
   shipment.events.push({
     _id: opaqueId('sev'),
     index: shipment.events.length,

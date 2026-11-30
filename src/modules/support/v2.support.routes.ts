@@ -17,8 +17,8 @@ export function createV2SupportRouter(): Router {
         { q: 'Can I cancel an order?', a: 'You can cancel before payment without a refund request. After payment, open a refund.' },
       ],
       contacts: {
-        phone: process.env.SUPPORT_PHONE ?? '+2348000000000',
-        whatsapp: process.env.SUPPORT_WHATSAPP ?? '+2348000000000',
+        phone: process.env.SUPPORT_PHONE ?? '9444303498',
+        whatsapp: process.env.SUPPORT_WHATSAPP ?? '9444303498',
         email: process.env.SUPPORT_EMAIL ?? 'support@mineralbridge.com',
       },
     });

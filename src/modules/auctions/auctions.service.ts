@@ -5,10 +5,13 @@ import type { ApiClient } from '../../common/middleware/request-context.js';
 import { addMs, MINUTE_MS, now } from '../../common/utils/clock.js';
 import { opaqueId } from '../../common/utils/ids.js';
 import { references } from '../../common/utils/references.js';
+import { logger } from '../../config/logger.js';
 import { auctionHub } from '../../realtime/auction-hub.js';
 import { AuctionModel, type AuctionStatus, type BidKind, type IAuction, type IBid } from '../../models/auction.model.js';
+import { recordAudit } from '../audit/audit.service.js';
 import { notifyUser } from '../notifications/notifications.service.js';
 import { ordersService } from '../orders/orders.service.js';
+import { sameActorId } from './auction-ids.js';
 import { auctionErrors, auctionMachine, bidderLabel, effectiveState, extendedCloseTime, nextValidBidMinor, reserveMet } from './auction.rules.js';
 import type { EffectiveState } from './auction.rules.js';
 import { auctionsRepository as repo } from './auctions.repository.js';
@@ -35,6 +38,19 @@ export type PlaceBidInput = {
 
 const MAX_WEB_RETRIES = 25;
 const MAX_AUTOBID_STEPS = 60;
+
+type CloseActor = { staffId: string; name: string } | null;
+type LeadingBid = { bidId: string; bidderId: string; amountMinor: number; placedAt: Date };
+
+function moneyText(amountMinor: number | undefined, currency: string): string {
+  if (amountMinor == null) return '';
+  return (amountMinor / 100).toLocaleString('en-US', { style: 'currency', currency });
+}
+
+function ageMs(value: Date | undefined): number {
+  if (!value) return Number.POSITIVE_INFINITY;
+  return now().getTime() - new Date(value).getTime();
+}
 
 function stateFilter(state: ListState, at: Date): FilterQuery<IAuction> {
   switch (state) {
@@ -129,15 +145,27 @@ export const auctionsService = {
     return updated;
   },
 
-  async transition(auctionId: string, to: AuctionStatus): Promise<IAuction> {
+  async transition(auctionId: string, to: AuctionStatus, actor: CloseActor = null): Promise<IAuction> {
     const a = await repo.findById(auctionId);
     if (!a) throw notFound('auction/not-found', 'Auction not found');
+    // Closing is idempotent. A second close returns the same winner instead of opening a second result.
+    if (to === 'ended') {
+      if (a.status === 'cancelled' || a.status === 'draft') auctionMachine.assert(a.status, to);
+      else if (a.status !== 'ended') {
+        auctionMachine.assert(a.status, 'ended');
+        const at = now();
+        const set: Record<string, unknown> = { status: 'ended' };
+        if (a.closesAt.getTime() > at.getTime()) set.closesAt = at;
+        await repo.cas({ _id: a._id, version: a.version, status: a.status }, { $set: set, $inc: { version: 1 } });
+      }
+      const done = await this.finalize(a._id, { force: true, actor });
+      if (!done) throw notFound('auction/not-found', 'Auction not found');
+      return done;
+    }
     auctionMachine.assert(a.status, to);
-    // Opening or closing by hand moves the clock to now, so the stored status and the clock agree.
     const at = now();
     const set: Record<string, unknown> = { status: to };
     if (to === 'live' && a.opensAt > at) set.opensAt = at;
-    if (to === 'ended' && a.closesAt > at) set.closesAt = at;
     const updated = await repo.cas({ _id: a._id, version: a.version, status: a.status }, { $set: set, $inc: { version: 1 } });
     if (!updated) throw conflict('auction/concurrent-update', 'Auction changed; retry');
     return updated;
@@ -152,9 +180,32 @@ export const auctionsService = {
   /** Lazily settle an auction whose clock has run out (idempotent; also run by the sweeper). */
   async ensureFinalized(a: IAuction): Promise<IAuction> {
     if (a.status === 'draft' || a.status === 'cancelled') return a;
-    if (a.outcome) return this.attachSettlement(a);
-    if (a.closesAt > now() && a.status !== 'ended') return a;
+    if (a.outcome?.finalizedAt) {
+      const hadOrder = Boolean(a.outcome.settlementOrderId);
+      const settled = await this.attachSettlement(a);
+      if (!hadOrder && settled.outcome?.settlementOrderId && !settled.outcome.notifiedAt) return this.announce(settled);
+      return settled;
+    }
+    if (a.closesAt.getTime() > now().getTime() && a.status !== 'ended') return a;
     return (await this.finalize(a._id)) ?? a;
+  },
+
+  /**
+   * Highest accepted bid. The bid collection is the source of truth; the denormalised
+   * `highest` pointer is used only when the bid row is missing. Ties go to the earlier bid.
+   */
+  async leadingBid(a: IAuction): Promise<LeadingBid | null> {
+    const row = await repo.highestValidBid(a._id);
+    const fromBids: LeadingBid | null = row
+      ? { bidId: row._id, bidderId: row.bidderId, amountMinor: row.amountMinor, placedAt: new Date(row.placedAt) }
+      : null;
+    const fromDoc: LeadingBid | null = a.highest?.bidderId && a.highest.amountMinor
+      ? { bidId: a.highest.bidId, bidderId: a.highest.bidderId, amountMinor: a.highest.amountMinor, placedAt: new Date(a.highest.placedAt) }
+      : null;
+    if (!fromBids) return fromDoc;
+    if (!fromDoc) return fromBids;
+    if (fromBids.amountMinor !== fromDoc.amountMinor) return fromBids.amountMinor > fromDoc.amountMinor ? fromBids : fromDoc;
+    return fromBids.placedAt.getTime() <= fromDoc.placedAt.getTime() ? fromBids : fromDoc;
   },
 
   /**
@@ -182,51 +233,98 @@ export const auctionsService = {
     });
     const final = (await repo.cas(
       { _id: a._id, 'outcome.settlementOrderId': { $exists: false } },
-      { $set: { 'outcome.settlementOrderId': order._id } },
+      { $set: { 'outcome.settlementOrderId': order._id, 'outcome.settlementOrderRef': order.reference } },
     )) ?? (await repo.findById(a._id)) ?? a;
-    if (final.outcome?.settlementOrderId) {
-      void notifyUser(a.outcome.winnerId, {
-        event: 'auction.won',
-        title: `You won ${a.name}`,
-        body: 'Proceed to payment for the lot you won.',
-        target: { type: 'auction', id: a._id },
-        data: { auctionId: a._id, orderId: order._id },
-      });
-    }
     return final;
   },
 
-  async finalize(auctionId: string): Promise<IAuction | null> {
+  /**
+   * One notification pass per auction, after the outcome is stored.
+   * The winner is told they won. Other bidders are told the result without the winner's identity.
+   */
+  async announce(a: IAuction): Promise<IAuction> {
+    if (!a.outcome?.finalizedAt || a.outcome.notifiedAt) return a;
+    const claimed = await repo.cas(
+      { _id: a._id, 'outcome.finalizedAt': { $exists: true }, 'outcome.notifiedAt': { $exists: false } },
+      { $set: { 'outcome.notifiedAt': now() } },
+    );
+    if (!claimed?.outcome) return (await repo.findById(a._id)) ?? a;
+    const result = claimed.outcome.result;
+    const amount = claimed.outcome.winningMinor ?? claimed.highest?.amountMinor;
+    const price = moneyText(amount, claimed.currency);
+    const bidders = await repo.bidderIds(claimed._id);
+    const winnerId = claimed.outcome.winnerId;
+    if (result === 'sold' && winnerId) {
+      void notifyUser(winnerId, {
+        event: 'auction.won',
+        title: `You won ${claimed.name}`,
+        body: price ? `Your winning bid of ${price} is confirmed. Proceed to payment.` : 'You won this auction. Proceed to payment.',
+        target: { type: 'auction', id: claimed._id },
+        data: { auctionId: claimed._id, orderId: claimed.outcome.settlementOrderId, orderRef: claimed.outcome.settlementOrderRef, outcome: 'won' },
+      });
+      for (const id of bidders) {
+        if (sameActorId(id, winnerId)) continue;
+        void notifyUser(String(id), {
+          event: 'auction.result',
+          title: `${claimed.name} has closed`,
+          body: price ? `You did not win. The winning bid was ${price}.` : 'You did not win this auction.',
+          target: { type: 'auction', id: claimed._id },
+          data: { auctionId: claimed._id, outcome: 'lost' },
+        });
+      }
+    } else if (result === 'reserve_not_met') {
+      for (const id of bidders) {
+        void notifyUser(String(id), {
+          event: 'auction.result',
+          title: `${claimed.name} did not sell`,
+          body: price ? `The reserve was not met. The highest bid was ${price}.` : 'The reserve was not met, so there is no winner.',
+          target: { type: 'auction', id: claimed._id },
+          data: { auctionId: claimed._id, outcome: 'reserve_not_met' },
+        });
+      }
+    }
+    return claimed;
+  },
+
+  async finalize(auctionId: string, opts: { force?: boolean; actor?: CloseActor } = {}): Promise<IAuction | null> {
     for (let i = 0; i < 4; i++) {
       const a = await repo.findById(auctionId);
       if (!a || a.status === 'draft' || a.status === 'cancelled') return a;
-      if (a.outcome) return this.attachSettlement(a);
+      if (a.outcome?.finalizedAt) {
+        const settled = await this.attachSettlement(a);
+        const age = ageMs(settled.outcome?.finalizedAt);
+        if (!settled.outcome?.notifiedAt && age >= 0 && age < 2 * 60_000) return this.announce(settled);
+        return settled;
+      }
       const at = now();
-      if (a.closesAt > at) return a;
-      const result = !a.highest ? 'no_bids' : reserveMet(a) ? 'sold' : 'reserve_not_met';
+      const due = Boolean(opts.force) || a.status === 'ended' || a.closesAt.getTime() <= at.getTime();
+      if (!due) return a;
+      const selected = await this.leadingBid(a);
+      const met = Boolean(selected && (!a.reserve || selected.amountMinor >= a.reserve.amountMinor));
+      const result = !selected ? 'no_bids' : met ? 'sold' : 'reserve_not_met';
+      const closesAt = a.closesAt.getTime() > at.getTime() ? at : a.closesAt;
+      const outcome: NonNullable<IAuction['outcome']> = { result, finalizedAt: at };
+      if (result === 'sold' && selected) {
+        outcome.winnerId = selected.bidderId;
+        outcome.winningMinor = selected.amountMinor;
+      }
       const updated = await repo.cas(
         { _id: a._id, version: a.version, 'outcome.finalizedAt': { $exists: false } },
         {
           $set: {
             status: 'ended',
-            outcome: { result, winnerId: result === 'sold' ? a.highest?.bidderId : undefined, winningMinor: result === 'sold' ? a.highest?.amountMinor : undefined, finalizedAt: at },
+            closesAt,
+            ...(selected ? { highest: selected } : {}),
+            outcome,
           },
           $inc: { version: 1 },
         },
       );
       if (!updated) continue;
+      let settled = updated;
       if (result === 'sold' && updated.highest) {
         try {
-          const settled = await this.attachSettlement(updated);
-          auctionHub.closed({
-            auctionId: a._id,
-            result,
-            winnerId: settled.outcome?.winnerId ?? null,
-            winningMinor: settled.outcome?.winningMinor ?? null,
-            currency: a.currency,
-            settlementOrderId: settled.outcome?.settlementOrderId ?? null,
-          });
-          return settled;
+          settled = await this.attachSettlement(updated);
         } catch (err) {
           auctionHub.closed({
             auctionId: a._id,
@@ -239,24 +337,40 @@ export const auctionsService = {
           throw err;
         }
       }
+      const announced = await this.announce(settled);
       auctionHub.closed({
         auctionId: a._id,
         result,
-        winnerId: updated.outcome?.winnerId ?? null,
-        winningMinor: updated.outcome?.winningMinor ?? null,
+        winnerId: announced.outcome?.winnerId ?? null,
+        winningMinor: announced.outcome?.winningMinor ?? announced.highest?.amountMinor ?? null,
         currency: a.currency,
-        settlementOrderId: null,
+        settlementOrderId: announced.outcome?.settlementOrderId ?? null,
       });
-      return updated;
+      await recordAudit({
+        actor: opts.actor ? { staffId: opts.actor.staffId, name: opts.actor.name } : null,
+        category: 'orders',
+        action: result === 'sold' ? 'Auction closed — winner declared' : result === 'reserve_not_met' ? 'Auction closed — reserve not met' : 'Auction closed — no bids',
+        record: { type: 'auction', id: a._id, label: a.reference },
+        after: { result, winnerId: announced.outcome?.winnerId ?? null, winningMinor: announced.outcome?.winningMinor ?? null, settlementOrderId: announced.outcome?.settlementOrderId ?? null },
+        activity: { text: `Auction ${a.reference} closed`, meta: result, kind: 'auction', ref: { type: 'auction', id: a._id } },
+      }).catch((err) => logger.error({ err, auctionId: a._id }, 'Auction close audit failed'));
+      return announced;
     }
     const last = await repo.findById(auctionId);
-    return last?.outcome ? this.attachSettlement(last) : last;
+    if (!last?.outcome?.finalizedAt) return last;
+    const settled = await this.attachSettlement(last);
+    return settled.outcome?.notifiedAt ? settled : this.announce(settled);
   },
 
   /** Scheduler hook: finalise every auction whose clock has run out. */
   async sweepDue(limit = 100): Promise<number> {
     const due = await repo.list(
-      { status: { $in: ['scheduled', 'live', 'paused'] }, closesAt: { $lte: now() }, 'outcome.finalizedAt': { $exists: false } },
+      {
+        $or: [
+          { status: { $in: ['scheduled', 'live', 'paused'] }, closesAt: { $lte: now() }, 'outcome.finalizedAt': { $exists: false } },
+          { status: 'ended', 'outcome.finalizedAt': { $exists: false } },
+        ],
+      },
       { closesAt: 1 },
       0,
       limit,
@@ -268,7 +382,7 @@ export const auctionsService = {
       0,
       limit,
     );
-    for (const a of unsettled.rows) await this.attachSettlement(a);
+    for (const a of unsettled.rows) await this.ensureFinalized(a);
     return due.rows.length + unsettled.rows.length;
   },
 
@@ -357,14 +471,23 @@ export const auctionsService = {
   async myBids(userId: string, filter: 'active' | 'won' | 'lost' | undefined, skip: number, limit: number) {
     const entries = await repo.auctionsBidOn(userId);
     const auctions = new Map((await repo.findMany(entries.map((e) => e.auctionId))).map((a) => [a._id, a]));
-    const rows: { auction: IAuction; yourBidMinor: number; status: 'leading' | 'outbid' | 'won' | 'lost' }[] = [];
+    const rows: { auction: IAuction; yourBidMinor: number; status: 'leading' | 'outbid' | 'won' | 'lost' | 'reserve_not_met' | 'closed' }[] = [];
     for (const e of entries) {
       let a = auctions.get(e.auctionId);
       if (!a) continue;
       a = await this.ensureFinalized(a);
       const st = effectiveState(a, now());
-      const youAreHighest = a.highest?.bidderId === userId;
-      const status = st === 'ended' ? (a.outcome?.result === 'sold' && a.outcome.winnerId === userId ? 'won' : 'lost') : youAreHighest ? 'leading' : 'outbid';
+      const youAreHighest = sameActorId(a.highest?.bidderId, userId);
+      const won = a.outcome?.result === 'sold' && sameActorId(a.outcome.winnerId, userId);
+      const status = st !== 'ended'
+        ? (youAreHighest ? 'leading' : 'outbid')
+        : won
+          ? 'won'
+          : a.outcome?.result === 'reserve_not_met'
+            ? 'reserve_not_met'
+            : a.outcome?.result === 'no_bids'
+              ? 'closed'
+              : 'lost';
       rows.push({ auction: a, yourBidMinor: e.best, status });
     }
     const counts = {
@@ -383,7 +506,7 @@ export const auctionsService = {
     }
     const best = (await repo.viewerBest(userId, [a._id])).get(a._id);
     const sold = a.outcome?.result === 'sold';
-    const won = sold && a.outcome?.winnerId === userId;
+    const won = sold && sameActorId(a.outcome?.winnerId, userId);
     const outcome = won ? 'won' : a.outcome?.result === 'reserve_not_met' && best !== undefined ? 'reserve_not_met' : best === undefined ? 'not_participated' : 'lost';
     return { auction: a, outcome, yourLastBidMinor: best ?? null, winningMinor: a.outcome?.winningMinor ?? null, settlementOrderId: won ? (a.outcome?.settlementOrderId ?? null) : null, unsold: !sold };
   },

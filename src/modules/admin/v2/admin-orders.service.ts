@@ -128,6 +128,9 @@ async function upsertLogisticsShipment(order: IOrder, partnerId: string, locatio
     status: pickedUp ? 'picked_up' : 'booked',
     currentLocation: location || undefined,
     pickup: location ? { address: location } : undefined,
+    route: order.side === 'buy'
+      ? { fromPort: 'Mineral Bridge vault', ...(location ? { toPort: location } : {}) }
+      : { toPort: 'Mineral Bridge vault', ...(location ? { fromPort: location } : {}) },
     progressPercent: 0,
     events: [event],
     documents: [],

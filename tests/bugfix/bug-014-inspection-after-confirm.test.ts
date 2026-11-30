@@ -58,7 +58,7 @@ describe('bugfix inspection after seller confirm (BUG-014)', () => {
     });
 
     const detail = await v2LifecycleService.sellerForm(userId, order.reference, {
-      payout: { method: 'bank_transfer', bankName: 'Test Bank', accountNumber: '12345678' },
+      payout: { method: 'bank_transfer', holder: 'Test Seller', bankName: 'Test Bank', accountNumber: '12345678', ifsc: 'HDFC0001234' },
       inspectionSlot: { date: '2026-12-01', time: '10:00', address: 'Lagos warehouse' },
       confirmed: true,
       version: 0,

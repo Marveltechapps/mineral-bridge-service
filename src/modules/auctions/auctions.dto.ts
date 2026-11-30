@@ -36,8 +36,9 @@ export function toMobileAuctionSummary(a: IAuction) {
     name: a.name,
     lot: { quantity: mobileQuantity(a.quantityGrams), grade: a.grade ?? null, display: lotDisplay },
     status,
-    bid: mobileMoney(m(a, currentMinor(a))),
-    bidLabel: status === 'upcoming' ? 'STARTING BID' : status === 'ended' ? 'SOLD FOR' : 'CURRENT BID',
+    bid: mobileMoney(m(a, a.outcome?.winningMinor ?? currentMinor(a))),
+    outcome: a.outcome?.result ?? null,
+    bidLabel: status === 'upcoming' ? 'STARTING BID' : status !== 'ended' ? 'CURRENT BID' : a.outcome?.result === 'sold' ? 'SOLD FOR' : a.outcome?.result === 'reserve_not_met' ? 'HIGHEST BID' : 'STARTING BID',
     closesAt: a.closesAt.toISOString(),
     opensAt: a.opensAt.toISOString(),
     countdownDisplay: countdownDisplay(a.closesAt, now()),
@@ -52,13 +53,16 @@ export function toMobileAuctionDetail(a: IAuction, viewer: Viewer) {
   const yourBid = viewer?.best.get(a._id);
   const status = mobileStatus(a);
   const youAreHighest = Boolean(viewer && sameActorId(a.highest?.bidderId, viewer.userId));
-  // BUG-018: expose outcome so clients do not infer "won" from youAreHighest alone.
+  const youWon = Boolean(viewer && a.outcome?.result === 'sold' && sameActorId(a.outcome.winnerId, viewer.userId));
+  // Winner identity and the settlement order stay with the winner. The amount is public.
   const outcome =
     status === 'ended' && a.outcome
       ? {
           result: a.outcome.result,
-          winnerId: a.outcome.winnerId ?? null,
-          youWon: Boolean(viewer && a.outcome.result === 'sold' && sameActorId(a.outcome.winnerId, viewer.userId)),
+          winnerId: youWon ? (a.outcome.winnerId ?? null) : null,
+          youWon,
+          winningBid: a.outcome.winningMinor != null ? mobileMoney(m(a, a.outcome.winningMinor)) : null,
+          orderRef: youWon ? (a.outcome.settlementOrderRef ?? null) : null,
         }
       : null;
   return {
@@ -126,6 +130,8 @@ export function toMobileMyBid(row: { auction: IAuction; yourBidMinor: number; st
     highestBid: mobileMoney(m(a, currentMinor(a)), { display: false }),
     youAreHighest: row.status === 'leading' || row.status === 'won',
     status: row.status,
+    outcome: a.outcome?.result ?? null,
+    winningBid: a.outcome?.winningMinor != null ? mobileMoney(m(a, a.outcome.winningMinor), { display: false }) : mobileMoney(m(a, currentMinor(a)), { display: false }),
     closesAt: a.closesAt.toISOString(),
   };
 }
@@ -168,7 +174,7 @@ export function toWebAuctionSummary(a: IAuction, viewer: Viewer) {
   const st = effectiveState(a, now());
   const state = st === 'upcoming' ? 'upcoming' : st === 'ended' || st === 'cancelled' ? 'ended' : 'live';
   const best = viewer?.best.get(a._id);
-  const isHighest = Boolean(viewer && a.highest?.bidderId === viewer.userId);
+  const isHighest = Boolean(viewer && sameActorId(a.highest?.bidderId, viewer.userId));
   const ceiling = viewer?.autoBids.get(a._id);
   return {
     id: a._id,
@@ -191,7 +197,7 @@ export function toWebAuctionSummary(a: IAuction, viewer: Viewer) {
           highestBid: best !== undefined ? webMoney(m(a, best)) : null,
           isHighestBidder: isHighest,
           outbid: state === 'live' && best !== undefined && !isHighest,
-          won: state === 'ended' && a.outcome?.result === 'sold' && a.outcome.winnerId === viewer.userId,
+          won: state === 'ended' && a.outcome?.result === 'sold' && sameActorId(a.outcome.winnerId, viewer.userId),
           autoBidCeiling: ceiling !== undefined ? webMoney(m(a, ceiling)) : null,
           reminderSet: viewer.reminders.has(a._id),
         }
@@ -205,13 +211,15 @@ export function toWebAuctionDetail(a: IAuction, viewer: Viewer) {
   if (summary.state === 'ended') {
     const best = viewer?.best.get(a._id);
     const sold = a.outcome?.result === 'sold';
-    const won = Boolean(viewer && sold && a.outcome?.winnerId === viewer.userId);
-    const outcome = !sold ? 'unsold' : won ? 'won' : best === undefined ? 'not_participated' : 'lost';
+    const won = Boolean(viewer && sold && sameActorId(a.outcome?.winnerId, viewer.userId));
+    const outcome = sold ? (won ? 'won' : best === undefined ? 'not_participated' : 'lost') : a.outcome?.result === 'no_bids' ? 'no_bids' : 'reserve_not_met';
     result = {
       outcome,
-      headline: outcome === 'won' ? 'You won this lot' : outcome === 'unsold' ? 'This lot did not sell' : outcome === 'lost' ? 'You did not win this lot' : 'Auction ended',
-      detail: outcome === 'won' ? 'Track settlement in My Orders.' : outcome === 'unsold' ? 'The reserve was not met.' : 'Browse upcoming lots.',
+      headline: outcome === 'won' ? 'You won this lot' : outcome === 'no_bids' ? 'This lot closed with no bids' : outcome === 'reserve_not_met' ? 'The reserve was not met' : outcome === 'lost' ? 'You did not win this lot' : 'Auction ended',
+      detail: outcome === 'won' ? 'Track settlement in My Orders.' : outcome === 'no_bids' ? 'No valid bids were placed.' : outcome === 'reserve_not_met' ? 'The highest bid did not meet the reserve.' : 'Browse upcoming lots.',
+      winningBid: a.outcome?.winningMinor != null ? webMoney(m(a, a.outcome.winningMinor)) : null,
       settlementOrderId: won ? (a.outcome?.settlementOrderId ?? null) : null,
+      settlementOrderRef: won ? (a.outcome?.settlementOrderRef ?? null) : null,
     };
   }
   return {

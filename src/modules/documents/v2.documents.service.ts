@@ -3,11 +3,15 @@ import { forbidden, notFound } from '../../common/errors/app-error.js';
 import { references } from '../../common/utils/references.js';
 import { OrderModel, type IOrder } from '../../models/order.model.js';
 import {
+  InspectionModel,
   IssuedDocumentModel,
+  QuotationModel,
   type IIssuedDocument,
   type IssuedDocumentType,
 } from '../../models/workflow.model.js';
 import type { ActorRef } from '../../models/schema-primitives.js';
+import { UserModel } from '../users/user.model.js';
+import { maskAccount } from '../orders/seller-payout.js';
 
 const TYPE_PREFIX: Partial<Record<IssuedDocumentType, string>> = {
   quotation: 'QT',
@@ -38,31 +42,146 @@ function summary(doc: IIssuedDocument) {
   };
 }
 
-function renderData(doc: IIssuedDocument, order?: IOrder | null) {
+function moneyText(value: unknown): string {
+  if (value == null || value === '') return '';
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (typeof value === 'object') {
+    const row = value as { display?: string; amountMinor?: number; currency?: string; scale?: number };
+    if (row.display) return row.display;
+    if (typeof row.amountMinor === 'number') {
+      const scale = row.scale ?? 2;
+      return `${row.currency || 'USD'} ${(row.amountMinor / 10 ** scale).toFixed(Math.min(scale, 2))}`;
+    }
+  }
+  return '';
+}
+
+function qtyText(qty: unknown): string {
+  if (!qty || typeof qty !== 'object') return '';
+  const row = qty as { value?: number; unit?: string; base?: number };
+  if (row.value != null && row.unit) return `${row.value} ${row.unit}`;
+  if (row.base != null && row.unit) return `${row.base} ${row.unit}`;
+  return '';
+}
+
+function kept(label: string, value: unknown): { label: string; value: unknown } | null {
+  if (value == null || value === '') return null;
+  return { label, value };
+}
+
+function pack(rows: Array<{ label: string; value: unknown } | null>): { label: string; value: unknown }[] {
+  return rows.filter((row): row is { label: string; value: unknown } => row != null);
+}
+
+type DocFacts = Record<string, unknown>;
+
+async function loadFacts(doc: IIssuedDocument, order: IOrder | null): Promise<DocFacts> {
+  const stored = (doc.data ?? {}) as Record<string, unknown>;
+  if (!order) return stored;
+  const user = await UserModel.findById(order.userId).select('profile email business').lean();
+  const profile = (user as { profile?: { fullName?: string; companyName?: string } } | null)?.profile;
+  const business = (user as { business?: { name?: string } } | null)?.business;
+  const customer = profile?.fullName || business?.name || profile?.companyName || order.customerNo || '';
+  const sell = order.side === 'sell';
+  const payout = ((order.sellerForm as { payout?: Record<string, unknown> } | undefined)?.payout) ?? {};
+  const facts: DocFacts = {
+    ...stored,
+    orderRef: order.reference,
+    sellerName: sell ? customer : 'Mineral Bridge',
+    buyerName: sell ? 'Mineral Bridge' : customer,
+    product: stored.product || order.sell?.name || order.lines?.[0]?.name || '',
+    holder: stored.holder || payout.holder || '',
+    bankName: stored.bankName || payout.bankName || '',
+    account: stored.account || payout.accountMasked || maskAccount(payout.account || payout.accountNumber),
+    ifsc: stored.ifsc || payout.ifsc || '',
+    method: stored.method || payout.label || payout.method || '',
+  };
+  if (doc.type === 'tax_invoice' || doc.type === 'payment_receipt') {
+    const quote = await QuotationModel.findOne({ orderId: order._id }).sort({ rev: -1 }).lean();
+    const lines = Array.isArray(stored.lines) ? stored.lines : (quote?.lines ?? []).map((line) => ({
+      name: line.name,
+      qty: qtyText(line.qty),
+      price: moneyText(line.price),
+    }));
+    facts.lines = lines;
+    facts.subtotal = moneyText(stored.subtotal || quote?.product || order.subtotal);
+    facts.total = moneyText(stored.total || quote?.total || order.pricing?.lockedTotal || order.total);
+    facts.rate = stored.rate ?? '';
+    const rate = Number(facts.rate);
+    const totalMinor = (quote?.total ?? order.pricing?.lockedTotal ?? order.total)?.amountMinor;
+    if (Number.isFinite(rate) && typeof totalMinor === 'number') {
+      facts.tax = moneyText({ amountMinor: Math.round(totalMinor * rate / 100), currency: order.total?.currency || 'USD', scale: 2 });
+    }
+  }
+  if (doc.type === 'inspection_report' || doc.type === 'test_certificate') {
+    const inspection = await InspectionModel.findOne({ orderId: order._id }).sort({ updatedAt: -1 }).lean();
+    const report = inspection?.report as {
+      certificateNo?: string; grade?: string; result?: string; remarks?: string;
+      net?: { value?: number; unit?: string; base?: number }; at?: Date;
+    } | undefined;
+    facts.certificateNo = stored.certificateNo || report?.certificateNo || '';
+    facts.grade = stored.grade || report?.grade || order.sell?.grade || '';
+    facts.net = stored.net || qtyText(report?.net) || qtyText(order.sell?.qty);
+    facts.result = stored.result || report?.result || '';
+    facts.remarks = stored.remarks || report?.remarks || '';
+    facts.inspectedAt = report?.at ? new Date(report.at).toISOString() : '';
+    facts.lotId = order.reference;
+  }
+  if (doc.type === 'payment_advice') {
+    facts.amount = moneyText(stored.amount || order.pricing?.lockedTotal || order.total);
+    facts.payoutRef = stored.payoutRef || '';
+  }
+  return facts;
+}
+
+function renderData(doc: IIssuedDocument, order: IOrder | null | undefined, facts: DocFacts) {
+  const title = String(facts.title || doc.type.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()));
+  const orderRef = order?.reference ?? String(facts.orderRef || doc.entity.id);
+  const summary = pack([
+    kept('Order', orderRef),
+    kept('Seller', facts.sellerName),
+    kept('Buyer', facts.buyerName),
+    kept('Product', facts.product),
+    kept('Status', order?.status),
+  ]);
+  let sections: { heading: string; rows: { label: string; value: unknown }[] }[];
+  if (doc.type === 'tax_invoice') {
+    const lines = Array.isArray(facts.lines) ? facts.lines as { name?: string; qty?: string; price?: string }[] : [];
+    sections = [
+      { heading: 'Invoice', rows: pack([kept('Invoice number', doc.number), kept('Issued', doc.issuedAt.toISOString()), kept('Order', orderRef), kept('Tax rate', facts.rate === '' || facts.rate == null ? '' : `${facts.rate}%`)]) },
+      { heading: 'Lines', rows: lines.map((line) => ({ label: String(line.name || 'Line'), value: [line.qty, line.price].filter(Boolean).join(' · ') })) },
+      { heading: 'Totals', rows: pack([kept('Subtotal', facts.subtotal), kept('Tax', facts.tax), kept('Total', facts.total)]) },
+    ];
+  } else if (doc.type === 'payment_advice') {
+    sections = [{
+      heading: 'Payment advice',
+      rows: pack([kept('Advice number', doc.number), kept('Order', orderRef), kept('Seller', facts.sellerName), kept('Product', facts.product), kept('Amount', facts.amount), kept('Payout reference', facts.payoutRef), kept('Method', facts.method), kept('Account holder', facts.holder), kept('Bank', facts.bankName), kept('Account', facts.account), kept('IFSC / SWIFT', facts.ifsc), kept('Issued', doc.issuedAt.toISOString())]),
+    }];
+  } else if (doc.type === 'inspection_report' || doc.type === 'test_certificate') {
+    sections = [{
+      heading: 'Inspection',
+      rows: pack([kept('Report number', facts.certificateNo || doc.number), kept('Order / lot', facts.lotId || orderRef), kept('Seller', facts.sellerName), kept('Product', facts.product), kept('Grade', facts.grade), kept('Net quantity', facts.net), kept('Result', facts.result), kept('Remarks', facts.remarks), kept('Inspected', facts.inspectedAt), kept('Issued', doc.issuedAt.toISOString())]),
+    }];
+  } else {
+    sections = [
+      { heading: 'Summary', rows: summary.length ? summary : [{ label: 'Order', value: orderRef }] },
+      ...(doc.data ? [{ heading: 'Details', rows: Object.entries(doc.data).map(([label, value]) => ({ label, value })) }] : []),
+    ];
+  }
   return {
-    title: doc.type.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    title,
     number: doc.number,
     version: doc.version,
     status: doc.status,
     issuedAt: doc.issuedAt.toISOString(),
     parties: {
       customerNo: order?.customerNo,
-      orderRef: order?.reference,
-      userId: doc.userId,
+      orderRef,
+      seller: facts.sellerName || undefined,
+      buyer: facts.buyerName || undefined,
     },
-    sections: [
-      {
-        heading: 'Summary',
-        rows: [
-          { label: 'Document type', value: doc.type },
-          { label: 'Order', value: order?.reference ?? doc.entity.id },
-          { label: 'Amount', value: order?.pricing?.lockedTotal ?? order?.total },
-          { label: 'Status', value: order?.status },
-        ],
-      },
-      ...(doc.data ? [{ heading: 'Details', rows: Object.entries(doc.data).map(([k, v]) => ({ label: k, value: v })) }] : []),
-    ],
-    data: doc.data ?? {},
+    sections,
+    data: facts,
   };
 }
 
@@ -130,7 +249,7 @@ export const v2DocumentsService = {
       }
     }
 
-    const payload = renderData(doc, order);
+    const payload = renderData(doc, order, await loadFacts(doc, order));
     if (input.format === 'pdf') {
       return { kind: 'pdf' as const, buffer: renderPdfBuffer(payload), filename: `${doc.number}.pdf` };
     }

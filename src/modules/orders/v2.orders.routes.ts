@@ -166,7 +166,11 @@ export function createV2OrdersRouter(): Router {
 
   r.post('/:ref/seller-form', validate({ body: z.object({
     payout: z.record(z.unknown()),
-    inspectionSlot: z.object({ date: z.string(), time: z.string(), address: z.string().min(5).max(300) }),
+    inspectionSlot: z.object({
+      date: z.string().trim().min(1).max(40),
+      time: z.string().trim().min(1).max(20),
+      address: z.string().trim().min(5).max(300),
+    }),
     confirmed: z.literal(true),
     version: z.number().int(),
   }) }), asyncHandler(async (req, res) => {

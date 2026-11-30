@@ -6,6 +6,7 @@ import { notifyUser } from '../../notifications/notifications.service.js';
 import { enqueueOutbox } from '../../outbox/outbox.service.js';
 import { casAdvanceOrder, loadOrderByRef } from '../../orders/v2.order-helpers.js';
 import { v2DocumentsService } from '../../documents/v2.documents.service.js';
+import { maskAccount } from '../../orders/seller-payout.js';
 
 const payoutApproverMinor = () => Number(process.env.PAYOUT_APPROVER_MINOR ?? 500_000);
 
@@ -148,7 +149,20 @@ export const adminPayoutsService = {
         type: 'payment_advice',
         userId: order.userId,
         actor: { kind: 'staff', id: staffId, name: input.staff.name },
-        data: { payoutRef: input.reference, amount: p.amount },
+        data: (() => {
+          const saved = (order.sellerForm as { payout?: Record<string, unknown> } | undefined)?.payout ?? {};
+          return {
+            payoutRef: input.reference,
+            amount: p.amount,
+            orderRef: order.reference,
+            product: order.sell?.name || order.lines?.[0]?.name || '',
+            method: String(saved.label || saved.method || p.destination?.method || ''),
+            holder: String(saved.holder || ''),
+            bankName: String(saved.bankName || ''),
+            account: String(saved.accountMasked || maskAccount(saved.account || saved.accountNumber) || p.destination?.display || ''),
+            ifsc: String(saved.ifsc || ''),
+          };
+        })(),
       });
       await notifyUser(order.userId, {
         event: 'payout.released',

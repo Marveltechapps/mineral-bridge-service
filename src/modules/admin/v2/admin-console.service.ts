@@ -17,7 +17,8 @@ import { canonicalSheetUnit, gramsToSheetQty, readSheetQuantity, sheetQuantityTo
 import { quotedPriceToE4PerGram } from '../../../common/utils/pricing-math.js';
 import { AuctionModel, BidModel } from '../../../models/auction.model.js';
 import { ordersService } from '../../orders/orders.service.js';
-import { MineralTypeModel, ProductModel } from '../../../models/catalog.model.js';
+import { MineralTypeModel, ProductModel, SubcategoryModel } from '../../../models/catalog.model.js';
+import { maskAccount } from '../../orders/seller-payout.js';
 import { Partner } from '../../../models/content.models.js';
 import { ShipmentModel } from '../../../models/contract-lc.model.js';
 import { OrderModel, type IOrder } from '../../../models/order.model.js';
@@ -74,6 +75,36 @@ export function consoleStage(side: string, stepKey: string | undefined, status: 
   const mapped = stepKey === 'ship' ? 'picked' : stepKey === 'delivered' && side === 'sell' ? 'received' : stepKey;
   const idx = mapped ? keys.indexOf(mapped) : 0;
   return { stage: idx < 0 ? 0 : idx, serverStep: stepKey || keys[Math.max(idx, 0)] || keys[0]! };
+}
+
+function shipStatusLabel(status: string): string {
+  switch (status) {
+    case 'booked':
+    case 'pickup_scheduled':
+      return 'Pickup scheduled';
+    case 'picked_up':
+    case 'loaded':
+      return 'Picked up';
+    case 'in_transit':
+    case 'delayed':
+    case 'discharged':
+      return 'In transit';
+    case 'delivered':
+      return 'Delivered';
+    case 'received_at_vault':
+      return 'Received at vault';
+    default:
+      return status || '';
+  }
+}
+
+function shipModeLabel(modes: string[] | undefined): string {
+  const names: Record<string, string> = { road: 'Road', rail: 'Rail', sea: 'Sea', air: 'Air' };
+  return (modes ?? []).map((mode) => names[mode.toLowerCase()] || mode).join(', ');
+}
+
+function escapeRe(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 const CONSOLE_KYC_KIND: Record<string, string> = {
@@ -381,10 +412,32 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
   const shipByOrder = new Map(shipments.map((s) => [String(s.orderId), s]));
   const inspByOrder = new Map(inspections.map((s) => [String(s.orderId), s]));
   const orderIds = orders.map((o) => String(o._id));
+  let documentRows = documents;
   if (orderIds.length) {
-    const linked = await ShipmentModel.find({ orderId: { $in: orderIds } }).sort({ updatedAt: 1 }).lean();
-    for (const shipment of linked) shipByOrder.set(String(shipment.orderId), shipment);
+    const [linkedShips, linkedInsp, linkedPay, linkedPayouts, linkedDocs] = await Promise.all([
+      ShipmentModel.find({ orderId: { $in: orderIds } }).sort({ updatedAt: 1 }).lean(),
+      InspectionModel.find({ orderId: { $in: orderIds } }).sort({ updatedAt: 1 }).lean(),
+      PaymentModel.find({ orderId: { $in: orderIds } }).sort({ createdAt: 1 }).lean(),
+      SellerPayoutModel.find({ orderId: { $in: orderIds } }).lean(),
+      IssuedDocumentModel.find({ 'entity.type': 'order', 'entity.id': { $in: orderIds } }).sort({ version: 1 }).lean(),
+    ]);
+    for (const shipment of linkedShips) shipByOrder.set(String(shipment.orderId), shipment);
+    for (const row of linkedInsp) inspByOrder.set(String(row.orderId), row);
+    for (const row of linkedPay) payByOrder.set(String(row.orderId), row);
+    for (const row of linkedPayouts) payoutByOrder.set(String(row.orderId), row);
+    const docById = new Map(documents.map((row) => [String(row._id), row]));
+    for (const row of linkedDocs) docById.set(String(row._id), row);
+    documentRows = [...docById.values()];
   }
+  const docsByOrder = new Map<string, typeof documentRows>();
+  for (const row of documentRows) {
+    const id = String(row.entity?.id || '');
+    if (!id) continue;
+    const list = docsByOrder.get(id) || [];
+    list.push(row);
+    docsByOrder.set(id, list);
+  }
+  const orderRefById = new Map(orders.map((row) => [String(row._id), row.reference]));
   const quotations = orderIds.length
     ? await QuotationModel.find({ orderId: { $in: orderIds } }).sort({ rev: 1 }).lean()
     : [];
@@ -470,6 +523,10 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
   const sellFileById = await describeAdminFiles(sellFileIds);
   const mappedOrders = orders.map((o) => {
     const cu = custByUser.get(o.userId);
+    const orderDocs = docsByOrder.get(String(o._id)) || [];
+    const latestDoc = (type: string) => [...orderDocs].reverse().find((row) => row.type === type && row.status !== 'cancelled');
+    const invDoc = latestDoc('tax_invoice');
+    const reportDoc = latestDoc('inspection_report') || latestDoc('test_certificate');
     const historyKey = [...(o.stageHistory ?? [])].reverse().find((s) => s.key)?.key;
     const staged = consoleStage(o.side, o.workflow?.stepKey || historyKey, o.status);
     const pay = payByOrder.get(String(o._id));
@@ -526,11 +583,11 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
               ...docIds.map((id, i) => {
                 const stored = sellFileById.get(id);
                 const ready = Boolean(stored?.ready);
-                const image = ready && (stored?.contentType || '').startsWith('image/');
+                const name = stored?.filename || `Supporting document ${i + 1}`;
                 return {
-                  kind: image ? 'photo' as const : 'doc' as const,
-                  name: stored?.filename || `sell-document-${i + 1}`,
-                  label: stored?.filename || `Supporting document ${i + 1}`,
+                  kind: 'doc' as const,
+                  name,
+                  label: name,
                   fileId: id,
                   mimeType: ready ? stored?.contentType || '' : '',
                   url: ready ? stored?.url || '' : '',
@@ -548,13 +605,14 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
               photos: Math.max(photoIds.length, o.sell.photosReceived ?? 0),
               photoFileIds: photoIds,
               files,
-              docs: docIds,
+              docs: docIds.map((id, i) => sellFileById.get(id)?.filename || `Supporting document ${i + 1}`),
               details: o.sell.details || '',
             };
           })()
         : undefined,
       stage: staged.stage,
       serverStep: staged.serverStep,
+      status: o.status,
       version: o.version ?? 0,
       live: true,
       at: ms(o.createdAt),
@@ -601,6 +659,38 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
       total,
       addr: [o.delivery?.org, o.delivery?.city, o.delivery?.country].filter(Boolean).join(', ') || cu?.country || '',
     };
+    const sellerForm = (o.sellerForm ?? {}) as {
+      payout?: Record<string, unknown>;
+      inspectionSlot?: { date?: string; time?: string; address?: string; location?: string };
+    };
+    if (sellerForm.payout || sellerForm.inspectionSlot) {
+      const payout = sellerForm.payout ?? {};
+      row.form = {
+        payout: {
+          method: String(payout.label || payout.method || ''),
+          holder: String(payout.holder || ''),
+          bank: String(payout.bankName || payout.bank || ''),
+          account: String(payout.accountMasked || maskAccount(payout.account || payout.accountNumber)),
+          ifsc: String(payout.ifsc || payout.swiftOrIfsc || payout.code || ''),
+        },
+        slot: {
+          date: sellerForm.inspectionSlot?.date || '',
+          time: sellerForm.inspectionSlot?.time || '',
+          location: sellerForm.inspectionSlot?.address || sellerForm.inspectionSlot?.location || '',
+        },
+      };
+    }
+    const links = (o.links ?? {}) as { invoiceNumber?: string; invoiceRate?: number };
+    const storedRate = (invDoc?.data as { rate?: number } | undefined)?.rate;
+    if (links.invoiceNumber || invDoc) {
+      row.invoice = {
+        no: links.invoiceNumber || invDoc?.number || '',
+        docNo: invDoc?.number || links.invoiceNumber || '',
+        at: invDoc?.issuedAt ? ms(invDoc.issuedAt) : undefined,
+        rate: typeof links.invoiceRate === 'number' ? links.invoiceRate : storedRate,
+        live: true,
+      };
+    }
     if (pay) {
       row.pay = {
         method: PAY_METHOD[pay.method] || pay.method,
@@ -631,16 +721,25 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
     }
     if (ship) {
       const events = (ship.events ?? []).map((e) => ({ t: e.title, at: ms(e.occurredAt), loc: e.location || '', note: '' }));
+      const sellSide = o.side === 'sell';
+      const delivery = [o.delivery?.org, o.delivery?.streetAddress, o.delivery?.city, o.delivery?.country].filter(Boolean).join(', ');
       row.ship = {
         id: ship.reference,
+        orderId: o.reference,
         partner: partnerName(partnerNameById, ship.partnerId, ''),
-        mode: (ship.mode ?? []).join(', '),
+        mode: shipModeLabel(ship.mode),
         scope: ship.direction || ship.scope || '',
         contact: ship.contact || '',
-        from: ship.pickup?.address || ship.route?.fromPort || '',
-        to: ship.route?.toPort || ship.currentLocation || '',
+        from: sellSide
+          ? (ship.pickup?.address || ship.route?.fromPort || '')
+          : (ship.route?.fromPort || 'Mineral Bridge vault'),
+        to: sellSide
+          ? (ship.route?.toPort || 'Mineral Bridge vault')
+          : (ship.route?.toPort || delivery),
+        location: ship.currentLocation || '',
         events,
-        status: events.at(-1)?.t || ship.status,
+        status: shipStatusLabel(ship.status),
+        at: ms((ship as { updatedAt?: Date }).updatedAt || ship.createdAt),
       };
     }
     if (insp) {
@@ -660,17 +759,19 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
           ? { weight: recordedQty(findings.weight) ?? 0, seals: findings.seals || '', result: findings.result || '', notes: findings.notes || '' }
           : undefined,
       };
-      if (report?.certificateNo) {
+      if (report?.certificateNo || reportDoc) {
         row.sgs = {
           agency: partnerName(partnerNameById, insp.agencyPartnerId, ''),
-          no: report.certificateNo,
-          grade: report.grade || '',
-          net: recordedQty(report.net) ?? recordedQty(findings?.weight) ?? 0,
-          result: report.result || '',
-          remarks: report.remarks || '',
-          fileId: report.fileId || '',
-          at: report.at ? ms(report.at) : undefined,
-          history: (report.history || []).map((item) => ({
+          no: report?.certificateNo || reportDoc?.number || '',
+          grade: report?.grade || '',
+          net: recordedQty(report?.net) ?? recordedQty(findings?.weight) ?? 0,
+          result: report?.result || '',
+          remarks: report?.remarks || '',
+          fileId: report?.fileId || reportDoc?.fileId || '',
+          docNo: reportDoc?.number || '',
+          liveDoc: Boolean(reportDoc?.number),
+          at: report?.at ? ms(report.at) : (reportDoc?.issuedAt ? ms(reportDoc.issuedAt) : undefined),
+          history: (report?.history || []).map((item) => ({
             no: item.certificateNo || '',
             grade: item.grade || '',
             result: item.result || '',
@@ -719,6 +820,10 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
       closed: a.status === 'ended' || a.status === 'cancelled',
       winner: winner?.id || null,
       winnerName: winner?.name || null,
+      outcome: a.outcome?.result || '',
+      finalBid: (a.outcome?.winningMinor ?? a.highest?.amountMinor)
+        ? moneyMajor({ amountMinor: a.outcome?.winningMinor ?? a.highest?.amountMinor, scale: 2 })
+        : 0,
       orderId: order?.reference || null,
       nextOffered: false,
       relisted: false,
@@ -754,11 +859,12 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
     };
   });
 
-  const docs = documents.map((d) => ({
+  const docs = documentRows.map((d) => ({
     no: d.number,
     type: DOC_TYPE[d.type] || d.type,
     entity: d.entity?.type || 'order',
-    eid: d.entity?.id || '',
+    eid: orderRefById.get(String(d.entity?.id || '')) || d.entity?.id || '',
+    orderId: String(d.entity?.id || ''),
     ver: d.version ?? 1,
     status: d.status,
     at: ms(d.issuedAt),
@@ -1018,6 +1124,20 @@ function gramsFrom(unit: string, amount: number): number {
   return Math.round(amount);
 }
 
+async function resolveConsoleMineral(token: string) {
+  const key = token.trim();
+  if (!key) return null;
+  const bySlug = await MineralTypeModel.findOne({ slug: key }).lean();
+  if (bySlug) return bySlug;
+  const byName = await MineralTypeModel.findOne({ name: new RegExp(`^${escapeRe(key)}$`, 'i'), active: { $ne: false } }).lean();
+  if (byName) return byName;
+  const bySub = await MineralTypeModel.findOne({ subcategorySlug: key, active: { $ne: false } }).lean();
+  if (bySub) return bySub;
+  const sub = await SubcategoryModel.findOne({ slug: key }).lean();
+  if (!sub) return null;
+  return MineralTypeModel.findOne({ subcategorySlug: sub.slug, active: { $ne: false } }).lean();
+}
+
 export async function createConsoleLot(input: {
   name: string;
   mineral: string;
@@ -1026,12 +1146,16 @@ export async function createConsoleLot(input: {
   origin: string;
   grade?: string;
   form?: string;
+  minOrder?: number;
+  referencePrice?: number;
 }) {
   if (!(input.avail > 0)) throw unprocessable('Enter a quantity greater than 0.', { avail: 'Must be greater than 0' });
+  if (input.origin.trim().length < 2) throw unprocessable('Add an origin.', { origin: 'Required' });
   const reference = await references.listing();
   const availableGrams = gramsFrom(input.unit, input.avail);
-  const mineralType = await MineralTypeModel.findOne({ slug: input.mineral.trim() }).lean();
+  const mineralType = await resolveConsoleMineral(input.mineral);
   if (!mineralType) throw unprocessable('Pick a subcategory from the catalogue.', { mineral: 'Unknown' });
+  const minOrder = input.minOrder != null && input.minOrder > 0 ? input.minOrder : 0;
   const doc = await ProductModel.create({
     reference,
     name: input.name,
@@ -1041,14 +1165,14 @@ export async function createConsoleLot(input: {
     mineralCode: mineralType.mineralCode || mineralType.slug.replace(/[^a-z0-9]/gi, '').slice(0, 12).toUpperCase() || 'MIN',
     form: input.form,
     grade: input.grade,
-    origin: { country: 'NG', display: input.origin },
+    origin: { country: 'NG', display: input.origin.trim() },
     status: 'draft',
     availableGrams,
-    minOrderGrams: 0,
-    unitPriceMinorE4PerGram: 0,
+    minOrderGrams: minOrder ? gramsFrom(input.unit, minOrder) : 0,
+    unitPriceMinorE4PerGram: input.referencePrice != null ? quotedPriceToE4PerGram(input.referencePrice, input.unit) : 0,
     qty: { measure: 'mass', unit: input.unit, base: availableGrams * 1000 },
     seller: { name: 'Mineral Bridge', tier: 'mineral_bridge', verified: true },
-    attributes: {},
+    attributes: { availableQty: input.avail, unit: input.unit, ...(minOrder ? { minQty: minOrder } : {}) },
     media: [],
     provenance: [],
     documents: [],

@@ -14,6 +14,7 @@ export type EventMeta = {
 export const EVENT_CATALOG: Record<string, EventMeta> = {
   'auction.outbid': { kind: 'auction', mobileKind: 'auction_outbid', iconKey: 'gavel', tone: 'warn', webKind: 'auction_outbid', severity: 'warning', webRoute: 'auctionDetail' },
   'auction.won': { kind: 'auction', mobileKind: 'auction_won', iconKey: 'trophy', tone: 'done', webKind: 'auction_won', severity: 'success', webRoute: 'auctionDetail' },
+  'auction.result': { kind: 'auction', mobileKind: 'auction_result', iconKey: 'gavel', tone: 'info', webKind: 'auction_result', severity: 'info', webRoute: 'auctionDetail' },
   'auction.ending': { kind: 'auction', mobileKind: 'auction_ending', iconKey: 'clock', tone: 'warn', webKind: 'auction_ending', severity: 'info', webRoute: 'auctionDetail' },
   'auction.opening': { kind: 'auction', mobileKind: 'auction_opening', iconKey: 'gavel', tone: 'info', webKind: 'auction_opening', severity: 'info', webRoute: 'auctionDetail' },
   'order.stage_changed': { kind: 'order', mobileKind: 'order_in_transit', iconKey: 'truck', tone: 'info', webKind: 'order_stage', severity: 'info', webRoute: 'orderDetail' },

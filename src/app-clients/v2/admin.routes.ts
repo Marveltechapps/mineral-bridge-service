@@ -760,7 +760,8 @@ export function createV2AdminRouter(): Router {
     }),
   }), asyncHandler(async (req, res) => {
     const b = req.body as { to: 'scheduled' | 'live' | 'paused' | 'ended' | 'cancelled'; reason?: string };
-    const updated = await auctionsService.transition(String(req.params.id), b.to);
+    const { staff } = getStaffContext(req);
+    const updated = await auctionsService.transition(String(req.params.id), b.to, { staffId: staff.id, name: staff.name });
     if (b.to === 'cancelled' && b.reason) {
       await AuctionModel.updateOne({ _id: updated._id }, { $set: { cancelReason: b.reason } });
       res.json({ ...updated, cancelReason: b.reason });
@@ -790,7 +791,8 @@ export function createV2AdminRouter(): Router {
   }));
 
   r.post('/auctions/:id/finalize', requireCsrf, requireAction('auction'), asyncHandler(async (req, res) => {
-    res.json(await auctionsService.finalize(String(req.params.id)));
+    const { staff } = getStaffContext(req);
+    res.json(await auctionsService.finalize(String(req.params.id), { force: true, actor: { staffId: staff.id, name: staff.name } }));
   }));
 
   r.post('/auctions/:id/extend', requireCsrf, requireAction('auction'), validate({
@@ -1019,11 +1021,14 @@ export function createV2AdminRouter(): Router {
         origin: z.string().min(2).max(160),
         grade: z.string().max(80).optional(),
         form: z.string().max(60).optional(),
+        minOrder: z.number().nonnegative().optional(),
+        referencePrice: z.number().nonnegative().optional(),
       }),
     }),
     asyncHandler(async (req, res) => {
       res.status(201).json(await createConsoleLot(req.body as {
         name: string; mineral: string; unit: 'g' | 'kg' | 't'; avail: number; origin: string; grade?: string; form?: string;
+        minOrder?: number; referencePrice?: number;
       }));
     }),
   );
@@ -1201,6 +1206,11 @@ export function createV2AdminRouter(): Router {
       status: z.enum(['booked', 'loaded', 'in_transit', 'discharged', 'delivered', 'delayed', 'pickup_scheduled', 'picked_up', 'received_at_vault']).optional(),
       location: z.string().max(180).optional(),
       note: z.string().max(500).optional(),
+      partner: z.string().max(160).optional(),
+      mode: z.string().max(40).optional(),
+      contact: z.string().max(160).optional(),
+      from: z.string().max(240).optional(),
+      to: z.string().max(240).optional(),
     }),
   }), asyncHandler(async (req, res) => {
     const { staff } = getStaffContext(req);

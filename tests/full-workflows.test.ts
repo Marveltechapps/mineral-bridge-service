@@ -187,7 +187,7 @@ describe('full buy and sell workflows on an isolated database', () => {
     expect((await at(sellRef)).key).toBe('contractMb');
     expect((await advance(sellRef, { signatory: 'Flow CEO' })).key).toBe('form');
     await v2LifecycleService.sellerForm(userId, sellRef, {
-      payout: { method: 'bank_transfer', account: '000111' },
+      payout: { method: 'bank_transfer', holder: 'Workflow Trader', bankName: 'Test Bank', account: '000111222', ifsc: 'HDFC0001234' },
       inspectionSlot: { date: '2026-12-01', time: '09:00', address: 'Nairobi yard' },
       confirmed: true,
       version: (await at(sellRef)).version,

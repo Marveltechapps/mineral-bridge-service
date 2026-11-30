@@ -47,7 +47,11 @@ export interface IAuction {
     winnerId?: string;
     winningMinor?: number;
     settlementOrderId?: string;
+    /** Customer-facing order reference. The id above is the internal order key. */
+    settlementOrderRef?: string;
     finalizedAt: Date;
+    /** Set once result notifications have been sent. Stops a second close from notifying again. */
+    notifiedAt?: Date;
   };
   imageUrl?: string;
   gradientFrom?: string;
@@ -96,7 +100,9 @@ export const AuctionModel = defineModel<IAuction>(
       winnerId: String,
       winningMinor: Number,
       settlementOrderId: String,
+      settlementOrderRef: String,
       finalizedAt: Date,
+      notifiedAt: Date,
     },
     imageUrl: String,
     gradientFrom: String,
