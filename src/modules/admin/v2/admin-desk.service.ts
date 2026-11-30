@@ -9,6 +9,7 @@ import { nextSequence, references } from '../../../common/utils/references.js';
 import { now } from '../../../common/utils/clock.js';
 import { channels as realtimeChannels, realtimeHub } from '../../../realtime/auction-hub.js';
 import { UserModel } from '../../users/user.model.js';
+import { StaffModel } from '../../staff/staff.model.js';
 import { opaqueId } from '../../../common/utils/ids.js';
 import { Partner } from '../../../models/content.models.js';
 import { ShipmentModel, type ShipmentStatus } from '../../../models/contract-lc.model.js';
@@ -371,6 +372,53 @@ export async function createStaffTicket(
   });
   await audit(staff, 'Support thread started', { type: 'Support', id: doc.reference });
   return { reference: doc.reference, id: String(doc._id), status: doc.status };
+}
+
+export async function updateTicket(
+  ref: string,
+  patch: { topic?: string; relatedRef?: string | null; assigneeName?: string },
+  staff: DeskStaff,
+) {
+  const ticket = await ticketByRef(ref);
+  const set: Record<string, unknown> = {};
+  const unset: Record<string, 1> = {};
+  if (patch.topic) {
+    const topic = patch.topic.trim();
+    set.topic = topic;
+    set.subject = topic;
+  }
+  if (patch.relatedRef !== undefined) {
+    const related = (patch.relatedRef || '').trim();
+    if (!related) {
+      unset.relatedTo = 1;
+      unset.orderId = 1;
+    } else {
+      const order = await OrderModel.findOne({ reference: related }).lean();
+      set.relatedTo = { type: order ? 'order' : 'record', id: related };
+      if (order) set.orderId = String(order._id);
+      else unset.orderId = 1;
+    }
+  }
+  if (patch.assigneeName) {
+    const name = patch.assigneeName.trim();
+    const person = await StaffModel.findOne({ name, deletedAt: { $exists: false } }).select('publicId name').lean();
+    if (!person) throw unprocessable('No staff member has that name.', { assigneeName: 'Unknown' });
+    set.assignee = { staffId: person.publicId, at: now() };
+  }
+  if (!Object.keys(set).length && !Object.keys(unset).length) return { reference: ticket.reference };
+  await SupportTicketModel.updateOne(
+    { _id: ticket._id },
+    { ...(Object.keys(set).length ? { $set: set } : {}), ...(Object.keys(unset).length ? { $unset: unset } : {}), $inc: { version: 1 } },
+  );
+  await audit(staff, 'Support thread edited', { type: 'Support', id: ticket.reference });
+  return { reference: ticket.reference };
+}
+
+export async function deleteTicket(ref: string, staff: DeskStaff, reason?: string) {
+  const ticket = await ticketByRef(ref);
+  await SupportTicketModel.deleteOne({ _id: ticket._id });
+  await audit(staff, 'Support thread deleted', { type: 'Support', id: ticket.reference }, reason);
+  return { ok: true as const };
 }
 
 const MANUAL_CHANNELS = ['push', 'email', 'sms', 'whatsapp'] as const;

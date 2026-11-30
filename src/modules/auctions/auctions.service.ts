@@ -6,7 +6,7 @@ import { addMs, MINUTE_MS, now } from '../../common/utils/clock.js';
 import { opaqueId } from '../../common/utils/ids.js';
 import { references } from '../../common/utils/references.js';
 import { auctionHub } from '../../realtime/auction-hub.js';
-import type { AuctionStatus, BidKind, IAuction, IBid } from '../../models/auction.model.js';
+import { AuctionModel, type AuctionStatus, type BidKind, type IAuction, type IBid } from '../../models/auction.model.js';
 import { notifyUser } from '../notifications/notifications.service.js';
 import { ordersService } from '../orders/orders.service.js';
 import { auctionErrors, auctionMachine, bidderLabel, effectiveState, extendedCloseTime, nextValidBidMinor, reserveMet } from './auction.rules.js';
@@ -151,15 +151,56 @@ export const auctionsService = {
 
   /** Lazily settle an auction whose clock has run out (idempotent; also run by the sweeper). */
   async ensureFinalized(a: IAuction): Promise<IAuction> {
-    if (a.outcome || a.status === 'draft' || a.status === 'cancelled') return a;
+    if (a.status === 'draft' || a.status === 'cancelled') return a;
+    if (a.outcome) return this.attachSettlement(a);
     if (a.closesAt > now() && a.status !== 'ended') return a;
     return (await this.finalize(a._id)) ?? a;
+  },
+
+  /**
+   * Creates the buy-workflow settlement order for a sold auction.
+   * The outcome is written first. If order creation fails, the next call retries
+   * instead of treating the missing order as "reserve not met".
+   */
+  async attachSettlement(a: IAuction): Promise<IAuction> {
+    if (a.outcome?.result !== 'sold' || !a.outcome.winnerId) return a;
+    if (a.outcome.settlementOrderId) {
+      await ordersService.ensureAuctionSettlementWorkflow(a.outcome.settlementOrderId);
+      return a;
+    }
+    const amountMinor = a.outcome.winningMinor ?? a.highest?.amountMinor;
+    if (!amountMinor) return a;
+    const order = await ordersService.createAuctionSettlementOrder({
+      auctionId: a._id,
+      name: a.name,
+      imageUrl: a.imageUrl,
+      grams: a.quantityGrams,
+      winnerId: a.outcome.winnerId,
+      amountMinor,
+      currency: a.currency,
+      productId: a.productId,
+    });
+    const final = (await repo.cas(
+      { _id: a._id, 'outcome.settlementOrderId': { $exists: false } },
+      { $set: { 'outcome.settlementOrderId': order._id } },
+    )) ?? (await repo.findById(a._id)) ?? a;
+    if (final.outcome?.settlementOrderId) {
+      void notifyUser(a.outcome.winnerId, {
+        event: 'auction.won',
+        title: `You won ${a.name}`,
+        body: 'Proceed to payment for the lot you won.',
+        target: { type: 'auction', id: a._id },
+        data: { auctionId: a._id, orderId: order._id },
+      });
+    }
+    return final;
   },
 
   async finalize(auctionId: string): Promise<IAuction | null> {
     for (let i = 0; i < 4; i++) {
       const a = await repo.findById(auctionId);
-      if (!a || a.outcome || a.status === 'draft' || a.status === 'cancelled') return a;
+      if (!a || a.status === 'draft' || a.status === 'cancelled') return a;
+      if (a.outcome) return this.attachSettlement(a);
       const at = now();
       if (a.closesAt > at) return a;
       const result = !a.highest ? 'no_bids' : reserveMet(a) ? 'sold' : 'reserve_not_met';
@@ -174,37 +215,42 @@ export const auctionsService = {
         },
       );
       if (!updated) continue;
-      let final = updated;
       if (result === 'sold' && updated.highest) {
-        const order = await ordersService.createAuctionSettlementOrder({
-          auctionId: a._id,
-          name: a.name,
-          imageUrl: a.imageUrl,
-          grams: a.quantityGrams,
-          winnerId: updated.highest.bidderId,
-          amountMinor: updated.highest.amountMinor,
-          currency: a.currency,
-        });
-        final = (await repo.cas({ _id: a._id }, { $set: { 'outcome.settlementOrderId': order._id } })) ?? updated;
-        void notifyUser(updated.highest.bidderId, {
-          event: 'auction.won',
-          title: `You won ${a.name}`,
-          body: 'Proceed to delivery details. Payment is held in escrow.',
-          target: { type: 'auction', id: a._id },
-          data: { auctionId: a._id, orderId: order._id },
-        });
+        try {
+          const settled = await this.attachSettlement(updated);
+          auctionHub.closed({
+            auctionId: a._id,
+            result,
+            winnerId: settled.outcome?.winnerId ?? null,
+            winningMinor: settled.outcome?.winningMinor ?? null,
+            currency: a.currency,
+            settlementOrderId: settled.outcome?.settlementOrderId ?? null,
+          });
+          return settled;
+        } catch (err) {
+          auctionHub.closed({
+            auctionId: a._id,
+            result,
+            winnerId: updated.outcome?.winnerId ?? null,
+            winningMinor: updated.outcome?.winningMinor ?? null,
+            currency: a.currency,
+            settlementOrderId: null,
+          });
+          throw err;
+        }
       }
       auctionHub.closed({
         auctionId: a._id,
         result,
-        winnerId: final.outcome?.winnerId ?? null,
-        winningMinor: final.outcome?.winningMinor ?? null,
+        winnerId: updated.outcome?.winnerId ?? null,
+        winningMinor: updated.outcome?.winningMinor ?? null,
         currency: a.currency,
-        settlementOrderId: final.outcome?.settlementOrderId ?? null,
+        settlementOrderId: null,
       });
-      return final;
+      return updated;
     }
-    return repo.findById(auctionId);
+    const last = await repo.findById(auctionId);
+    return last?.outcome ? this.attachSettlement(last) : last;
   },
 
   /** Scheduler hook: finalise every auction whose clock has run out. */
@@ -216,7 +262,65 @@ export const auctionsService = {
       limit,
     );
     for (const a of due.rows) await this.finalize(a._id);
-    return due.rows.length;
+    const unsettled = await repo.list(
+      { 'outcome.result': 'sold', 'outcome.winnerId': { $exists: true }, 'outcome.settlementOrderId': { $exists: false } },
+      { closesAt: 1 },
+      0,
+      limit,
+    );
+    for (const a of unsettled.rows) await this.attachSettlement(a);
+    return due.rows.length + unsettled.rows.length;
+  },
+
+  /** Edits a scheduled, paused, or draft auction that has not received a bid. */
+  async updateOpen(idOrRef: string, patch: {
+    quantityGrams?: number;
+    startingBidMinor?: number;
+    stepMinor?: number;
+    reserveMinor?: number | null;
+    opensAt?: string;
+    closesAt?: string;
+  }): Promise<IAuction> {
+    const auction = await AuctionModel.findOne({ $or: [{ _id: idOrRef }, { reference: idOrRef }] }).lean<IAuction>();
+    if (!auction) throw notFound('auction/not-found', 'Auction not found');
+    if (auction.status !== 'scheduled' && auction.status !== 'paused' && auction.status !== 'draft') {
+      throw conflict('auction/not-editable', 'Only a scheduled or paused auction with no bids can be edited.');
+    }
+    if ((auction.bidCount ?? 0) > 0) throw conflict('auction/has-bids', 'This auction already has bids.');
+    const set: Record<string, unknown> = {};
+    const unset: Record<string, 1> = {};
+    if (patch.quantityGrams != null) {
+      if (!(patch.quantityGrams > 0)) throw unprocessable('Quantity must be greater than 0.', { quantityGrams: 'Invalid' });
+      set.quantityGrams = patch.quantityGrams;
+    }
+    if (patch.startingBidMinor != null) {
+      if (!(patch.startingBidMinor > 0)) throw unprocessable('Starting bid must be greater than 0.', { startingBidMinor: 'Invalid' });
+      set.startingBid = { amountMinor: Math.round(patch.startingBidMinor), currency: auction.currency, scale: 2 };
+    }
+    if (patch.stepMinor != null) {
+      if (!(patch.stepMinor > 0)) throw unprocessable('Bid step must be greater than 0.', { stepMinor: 'Invalid' });
+      set.minimumIncrement = { amountMinor: Math.round(patch.stepMinor), currency: auction.currency, scale: 2 };
+    }
+    if (patch.reserveMinor === null || patch.reserveMinor === 0) unset.reserve = 1;
+    else if (patch.reserveMinor != null) {
+      if (patch.reserveMinor < 0) throw unprocessable('Reserve cannot be negative.', { reserveMinor: 'Invalid' });
+      set.reserve = { amountMinor: Math.round(patch.reserveMinor), currency: auction.currency, scale: 2 };
+    }
+    const opensAt = patch.opensAt ? new Date(patch.opensAt) : new Date(auction.opensAt);
+    const closesAt = patch.closesAt ? new Date(patch.closesAt) : new Date(auction.closesAt);
+    if (Number.isNaN(opensAt.getTime()) || Number.isNaN(closesAt.getTime()) || closesAt.getTime() <= opensAt.getTime()) {
+      throw unprocessable('The close time must be after the open time.', { closesAt: 'Invalid' });
+    }
+    if (patch.opensAt) set.opensAt = opensAt;
+    if (patch.closesAt) set.closesAt = closesAt;
+    if (!Object.keys(set).length && !Object.keys(unset).length) return auction;
+    const updated = await AuctionModel.findOneAndUpdate(
+      { _id: auction._id, bidCount: auction.bidCount ?? 0, status: auction.status },
+      { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}), $inc: { version: 1 } },
+      { new: true },
+    ).lean<IAuction>();
+    if (!updated) throw conflict('auction/concurrent-update', 'Auction changed; retry');
+    return updated;
   },
 
   startSweeper(intervalMs = 5_000): () => void {

@@ -17,6 +17,8 @@ import { adminV2OrdersService } from '../../modules/admin/v2/admin-orders.servic
 import {
   assignTicket,
   createStaffTicket,
+  deleteTicket,
+  updateTicket,
   downloadDocument,
   holdInventory,
   removePartner,
@@ -767,6 +769,26 @@ export function createV2AdminRouter(): Router {
     res.json(updated);
   }));
 
+  r.patch('/auctions/:id', requireCsrf, requireAction('auction'), validate({
+    body: z.object({
+      quantityGrams: z.number().positive().optional(),
+      startingBidMinor: z.number().int().positive().optional(),
+      stepMinor: z.number().int().positive().optional(),
+      reserveMinor: z.number().int().nonnegative().nullable().optional(),
+      opensAt: z.string().optional(),
+      closesAt: z.string().optional(),
+    }),
+  }), asyncHandler(async (req, res) => {
+    res.json(await auctionsService.updateOpen(String(req.params.id), req.body as {
+      quantityGrams?: number;
+      startingBidMinor?: number;
+      stepMinor?: number;
+      reserveMinor?: number | null;
+      opensAt?: string;
+      closesAt?: string;
+    }));
+  }));
+
   r.post('/auctions/:id/finalize', requireCsrf, requireAction('auction'), asyncHandler(async (req, res) => {
     res.json(await auctionsService.finalize(String(req.params.id)));
   }));
@@ -993,7 +1015,7 @@ export function createV2AdminRouter(): Router {
         name: z.string().min(2).max(160),
         mineral: z.string().min(2).max(60),
         unit: z.enum(['g', 'kg', 't']),
-        avail: z.number().nonnegative(),
+        avail: z.number().positive(),
         origin: z.string().min(2).max(160),
         grade: z.string().max(80).optional(),
         form: z.string().max(60).optional(),
@@ -1019,10 +1041,17 @@ export function createV2AdminRouter(): Router {
         unit: z.enum(['g', 'kg', 't']).optional(),
         minOrder: z.number().nonnegative().optional(),
         referencePrice: z.number().nonnegative().optional(),
+        form: z.string().max(60).optional(),
+        origin: z.string().max(160).optional(),
+        lab: z.string().max(120).optional(),
+        cert: z.string().max(80).optional(),
       }),
     }),
     asyncHandler(async (req, res) => {
-      res.json(await updateConsoleLot(String(req.params.ref), req.body as { name?: string; grade?: string; status?: 'listed' | 'draft' | 'sold out' | 'archived'; avail?: number; unit?: 'g' | 'kg' | 't'; minOrder?: number; referencePrice?: number }));
+      res.json(await updateConsoleLot(String(req.params.ref), req.body as {
+        name?: string; grade?: string; status?: 'listed' | 'draft' | 'sold out' | 'archived'; avail?: number; unit?: 'g' | 'kg' | 't';
+        minOrder?: number; referencePrice?: number; form?: string; origin?: string; lab?: string; cert?: string;
+      }));
     }),
   );
 
@@ -1095,6 +1124,23 @@ export function createV2AdminRouter(): Router {
   }), asyncHandler(async (req, res) => {
     const { staff } = getStaffContext(req);
     res.json(await setTicketStatus(String(req.params.ref), (req.body as { status: 'open' | 'resolved' }).status, staff));
+  }));
+  r.patch('/support/:ref', requireCsrf, requireAction('support'), validate({
+    body: z.object({
+      topic: z.string().trim().min(1).max(80).optional(),
+      relatedRef: z.string().trim().max(80).nullable().optional(),
+      assigneeName: z.string().trim().min(1).max(120).optional(),
+    }),
+  }), asyncHandler(async (req, res) => {
+    const { staff } = getStaffContext(req);
+    res.json(await updateTicket(String(req.params.ref), req.body as { topic?: string; relatedRef?: string | null; assigneeName?: string }, staff));
+  }));
+  r.delete('/support/:ref', requireCsrf, requireAction('support'), validate({
+    body: z.object({ reason: z.string().trim().max(500).optional() }).optional(),
+  }), asyncHandler(async (req, res) => {
+    const { staff } = getStaffContext(req);
+    await deleteTicket(String(req.params.ref), staff, (req.body as { reason?: string } | undefined)?.reason);
+    res.status(204).end();
   }));
   r.post('/support/:ref/assign', requireCsrf, requireAction('support'), asyncHandler(async (req, res) => {
     const { staff } = getStaffContext(req);

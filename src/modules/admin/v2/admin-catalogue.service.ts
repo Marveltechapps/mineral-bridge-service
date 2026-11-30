@@ -69,6 +69,7 @@ export interface CatalogueMineralNode {
   sellable: boolean;
   mineralCode: string | null;
   lots: number;
+  listed: number;
 }
 export interface CatalogueCategoryNode {
   id: string;
@@ -88,9 +89,16 @@ export async function catalogueTree(): Promise<CatalogueCategoryNode[]> {
     CategoryModel.find({}).sort({ sort: 1, name: 1 }).lean<ICategory[]>(),
     SubcategoryModel.find({}).sort({ sort: 1, name: 1 }).lean<ISubcategory[]>(),
     MineralTypeModel.find({}).sort({ sort: 1, name: 1 }).lean<IMineralType[]>(),
-    ProductModel.aggregate<{ _id: { type: string }; n: number }>([{ $group: { _id: { type: '$typeSlug' }, n: { $sum: 1 } } }]),
+    ProductModel.aggregate<{ _id: { type: string }; n: number; listed: number }>([
+      { $group: {
+        _id: { type: '$typeSlug' },
+        n: { $sum: 1 },
+        listed: { $sum: { $cond: [{ $eq: ['$status', 'active'] }, 1, 0] } },
+      } },
+    ]),
   ]);
   const lotsByType = new Map(counts.map((row) => [row._id.type, row.n]));
+  const listedByType = new Map(counts.map((row) => [row._id.type, row.listed]));
   return cats.map((category) => {
     const minerals = types.filter((t) => t.categorySlug === category.slug).map((t) => ({
       slug: t.slug,
@@ -100,6 +108,7 @@ export async function catalogueTree(): Promise<CatalogueCategoryNode[]> {
       sellable: t.sellable,
       mineralCode: t.mineralCode ?? null,
       lots: lotsByType.get(t.slug) ?? 0,
+      listed: listedByType.get(t.slug) ?? 0,
     }));
     return {
       id: category._id,
@@ -128,7 +137,8 @@ export async function consoleCategories() {
     label: c.name,
     active: c.active,
     live: true,
-    subs: c.minerals.map((m) => ({ id: m.slug, label: m.name, active: m.active, live: true })),
+    lots: c.lots,
+    subs: c.minerals.map((m) => ({ id: m.slug, label: m.name, active: m.active, live: true, lots: m.lots, listed: m.listed })),
   }));
 }
 
@@ -352,7 +362,16 @@ async function moveMineral(type: IMineralType, toCategory: string) {
       lotsUnder({ subcategorySlug: oldSub }),
     ]);
     if (!stillTypes && !stillLots) await SubcategoryModel.deleteOne({ slug: oldSub });
+    else await syncSubcategoryActive(oldSub);
   }
+  await syncSubcategoryActive(newSub);
+}
+
+/** Customer apps list a subcategory only while it is active. Hide the group when every mineral under it is off. */
+async function syncSubcategoryActive(subcategorySlug: string | undefined) {
+  if (!subcategorySlug) return;
+  const active = await MineralTypeModel.exists({ subcategorySlug, active: true });
+  await SubcategoryModel.updateOne({ slug: subcategorySlug }, { $set: { active: Boolean(active) } });
 }
 
 export async function updateMineral(
@@ -387,6 +406,7 @@ export async function updateMineral(
     const siblings = await MineralTypeModel.countDocuments({ subcategorySlug: type.subcategorySlug });
     if (siblings === 1) await SubcategoryModel.updateOne({ slug: type.subcategorySlug }, { $set: { name: String(set.name) } });
   }
+  if (patch.active !== undefined || moved) await syncSubcategoryActive(updated.subcategorySlug);
   const action = moved ? 'Subcategory moved' : set.active === undefined ? 'Subcategory updated' : set.active ? 'Subcategory on' : 'Subcategory off';
   await audit(
     staff,

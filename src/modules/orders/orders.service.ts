@@ -7,7 +7,10 @@ import { feeMinor, FEES, quotedPriceToE4PerGram, totalMinor } from '../../common
 import { commercialUnit, fromGrams, gramsInUnit, type QuantityUnit } from '../../common/utils/quantity.js';
 import { references } from '../../common/utils/references.js';
 import { channels, realtimeHub } from '../../realtime/auction-hub.js';
-import type { IOrder, IOrderLine, OrderStatus, PaymentMethod } from '../../models/order.model.js';
+import { OrderModel, type IOrder, type IOrderLine, type OrderStatus, type PaymentMethod } from '../../models/order.model.js';
+import { startWorkflow } from '../workflow/workflow.service.js';
+import { stepIndex } from '../workflow/workflow.definitions.js';
+import { toPersistedWorkflow } from './v2.order-helpers.js';
 import type { IProduct } from '../../models/catalog.model.js';
 import type { IUser } from '../../models/user.model.js';
 import type { MoneyDoc } from '../../models/_shared.js';
@@ -170,6 +173,19 @@ function assertNeededBy(neededBy: string | undefined): void {
       message: `Earliest delivery is ${MIN_LEAD_DAYS} days from today`,
       fields: { neededBy: `At least ${MIN_LEAD_DAYS} days ahead` },
     });
+  }
+}
+
+const PAYMENT_STEP = 'paid';
+
+/** True when an auction settlement is still before the customer payment step. */
+function auctionSettlementNeedsPaymentStep(order: { workflow?: { definition?: string; stepKey?: string } | null }): boolean {
+  const workflow = order.workflow;
+  if (!workflow || workflow.definition !== 'buy.v2' || !workflow.stepKey) return true;
+  try {
+    return stepIndex('buy.v2', workflow.stepKey) < stepIndex('buy.v2', PAYMENT_STEP);
+  } catch {
+    return true;
   }
 }
 
@@ -346,21 +362,23 @@ export const ordersService = {
   },
 
   /** Settlement order for an auction win; unique per auction via `settlementKey`. */
-  async createAuctionSettlementOrder(a: { auctionId: string; name: string; imageUrl?: string; grams: number; winnerId: string; amountMinor: number; currency: string }) {
+  async createAuctionSettlementOrder(a: { auctionId: string; name: string; imageUrl?: string; grams: number; winnerId: string; amountMinor: number; currency: string; productId?: string }) {
     const key = `auction:${a.auctionId}`;
     const existing = await repo.findBySettlementKey(key);
-    if (existing) return existing;
+    if (existing) return this.ensureAuctionSettlementWorkflow(existing._id);
     const unit = Math.round((a.amountMinor * 10_000) / Math.max(1, a.grams));
-    const line: IOrderLine = { name: a.name, imageUrl: a.imageUrl, grams: a.grams, unitPriceMinorE4PerGram: unit, lineTotalMinor: a.amountMinor };
+    const line: IOrderLine = { productId: a.productId, name: a.name, imageUrl: a.imageUrl, grams: a.grams, unitPriceMinorE4PerGram: unit, lineTotalMinor: a.amountMinor };
     const money = (n: number): MoneyDoc => ({ amountMinor: n, currency: a.currency });
+    const workflow = toPersistedWorkflow(startWorkflow('buy.v2', 'paid'));
     try {
-      return await repo.insert({
+      const created = await repo.insert({
         reference: await references.order(),
         userId: a.winnerId,
         side: 'buy',
         status: 'pending_review',
         stageIndex: 0,
-        stageHistory: [{ index: 0, key: 'verification', at: now(), note: 'Auction win' }],
+        stageHistory: [{ index: 0, key: 'paid', at: now(), note: 'Auction win — payment due' }],
+        workflow,
         source: { kind: 'auction', refId: a.auctionId },
         lines: [line],
         totalGrams: a.grams,
@@ -376,13 +394,35 @@ export const ordersService = {
         settlementKey: key,
         version: 0,
       });
+      return created;
     } catch (err) {
       if (repo.isDuplicateKey(err)) {
         const again = await repo.findBySettlementKey(key);
-        if (again) return again;
+        if (again) return this.ensureAuctionSettlementWorkflow(again._id);
       }
       throw err;
     }
+  },
+
+  /**
+   * Auction settlement opens on the customer payment step of buy.v2.
+   * Orders created before that link are moved forward only while they are still
+   * before payment; a step the customer or desk has already passed is left alone.
+   */
+  async ensureAuctionSettlementWorkflow(orderId: string): Promise<IOrder> {
+    const order = await OrderModel.findById(orderId);
+    if (!order) throw notFound('order/not-found', 'Settlement order not found');
+    if (order.source?.kind === 'auction' && auctionSettlementNeedsPaymentStep(order)) {
+      const workflow = toPersistedWorkflow(startWorkflow('buy.v2', 'paid'));
+      order.workflow = workflow;
+      order.priceConfirmed = true;
+      const history = order.stageHistory ?? [];
+      if (!history.some((step) => step.key === 'paid')) {
+        order.stageHistory = [...history, { index: 0, key: 'paid', at: now(), note: 'Auction win — payment due' }];
+      }
+      await order.save();
+    }
+    return order.toObject();
   },
 
   /** Party check. Web contract demands 403 (never 404, which would leak existence). */

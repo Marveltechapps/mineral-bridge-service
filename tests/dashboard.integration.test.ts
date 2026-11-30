@@ -71,6 +71,30 @@ describe('dashboard integration against the database', () => {
     return { agent, csrf, call };
   }
 
+  /** Lot creation only accepts a mineral that already exists in the catalogue. */
+  async function seedMineral(slug: string) {
+    const { CategoryModel, SubcategoryModel, MineralTypeModel } = await import('../src/models/catalog.model.js');
+    if (!(await CategoryModel.exists({ slug: 'base' }))) {
+      await CategoryModel.create({ slug: 'base', name: 'Base metals', sort: 1, active: true });
+    }
+    if (!(await SubcategoryModel.exists({ slug: 'concentrates' }))) {
+      await SubcategoryModel.create({ slug: 'concentrates', name: 'Concentrates', categorySlug: 'base', sort: 1, active: true });
+    }
+    if (!(await MineralTypeModel.exists({ slug }))) {
+      await MineralTypeModel.create({
+        slug,
+        name: slug[0]!.toUpperCase() + slug.slice(1),
+        categorySlug: 'base',
+        subcategorySlug: 'concentrates',
+        mineralCode: slug.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase(),
+        sellable: true,
+        tiers: [1, 2, 3],
+        sort: 1,
+        active: true,
+      });
+    }
+  }
+
   it('rejects anonymous console access and enforces action permissions', async () => {
     const missingClient = await request(app).get('/v2/admin/console');
     expect(missingClient.status).toBe(400);
@@ -183,7 +207,7 @@ describe('dashboard integration against the database', () => {
       businessName: 'Integration Mining',
       role: 'seller',
     });
-    expect(created.status).toBe(201);
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
     expect(created.body.customerNo).toMatch(/^C-/);
     const renamed = await ceo.call('patch', `/v2/admin/customers/${created.body.id}`).send({ fullName: 'Renamed Customer', countryCode: 'KE' });
     expect(renamed.status).toBe(200);
@@ -195,10 +219,11 @@ describe('dashboard integration against the database', () => {
     expect(back.status).toBe(200);
     expect((await UserModel.findById(created.body.id).lean())?.accountStatus).toBe('active');
 
+    await seedMineral('tantalum');
     const draft = await ceo.call('post', '/v2/admin/catalogue/lots').send({
       name: 'Draft Coltan', mineral: 'tantalum', unit: 'kg', avail: 4, origin: 'Rubaya · DR Congo', grade: 'Ta 28%',
     });
-    expect(draft.status).toBe(201);
+    expect(draft.status, JSON.stringify(draft.body)).toBe(201);
     const listed = await ceo.call('patch', `/v2/admin/catalogue/lots/${draft.body.reference}`).send({ status: 'listed', grade: 'Ta 30%' });
     expect(listed.status).toBe(200);
     expect(listed.body.status).toBe('active');
@@ -412,8 +437,9 @@ describe('dashboard integration against the database', () => {
     const ceo = await signIn('ceo@mineralbridge.co.ke');
     const { ProductModel } = await import('../src/models/catalog.model.js');
     const { FileModel } = await import('../src/models/file.model.js');
+    await seedMineral('tin');
     const lot = await ceo.call('post', '/v2/admin/catalogue/lots').send({ name: 'Media lot', mineral: 'tin', unit: 'kg', avail: 3, origin: 'Jos · Nigeria' });
-    expect(lot.status).toBe(201);
+    expect(lot.status, JSON.stringify(lot.body)).toBe(201);
     const ref = lot.body.reference as string;
     const base = `/v2/admin/catalogue/lots/${ref}/media`;
 
@@ -477,7 +503,9 @@ describe('dashboard integration against the database', () => {
   it('adjusts lot stock with an audit note and compare-and-set safety', async () => {
     const ceo = await signIn('ceo@mineralbridge.co.ke');
     const { ProductModel } = await import('../src/models/catalog.model.js');
+    await seedMineral('tin');
     const lot = await ceo.call('post', '/v2/admin/catalogue/lots').send({ name: 'Stock lot', mineral: 'tin', unit: 'kg', avail: 2, origin: 'Jos · Nigeria' });
+    expect(lot.status, JSON.stringify(lot.body)).toBe(201);
     const ref = lot.body.reference as string;
     await ceo.call('patch', `/v2/admin/catalogue/lots/${ref}`).send({ status: 'listed' });
     const url = `/v2/admin/catalogue/lots/${ref}/stock`;

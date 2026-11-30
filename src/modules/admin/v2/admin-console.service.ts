@@ -16,6 +16,7 @@ import { gramsInUnit } from '../../../common/utils/quantity.js';
 import { canonicalSheetUnit, gramsToSheetQty, readSheetQuantity, sheetQuantityToGrams, sheetUnitIsMass } from '../../catalog/sheet-quantity.js';
 import { quotedPriceToE4PerGram } from '../../../common/utils/pricing-math.js';
 import { AuctionModel, BidModel } from '../../../models/auction.model.js';
+import { ordersService } from '../../orders/orders.service.js';
 import { MineralTypeModel, ProductModel } from '../../../models/catalog.model.js';
 import { Partner } from '../../../models/content.models.js';
 import { ShipmentModel } from '../../../models/contract-lc.model.js';
@@ -315,23 +316,63 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
     consoleStockMoves(),
   ]);
 
+  const pageProductIds = new Set(products.map((p) => String(p._id)));
   const productById = new Map(products.map((p) => [String(p._id), p]));
   const productByRef = new Map(products.map((p) => [p.reference, p]));
-  // Auctions and orders are paged separately from products. A live auction on this page can
-  // point at a lot that is not in this page's product slice; resolve those lots before mapping.
+  // Auctions and orders are paged separately from the records they point at.
+  // Resolve winners, settlement orders, and lots that are not on this page before mapping.
   const wantedProductIds = new Set<string>();
   const noteProduct = (id?: string) => { if (id) wantedProductIds.add(String(id)); };
   for (const auction of auctions) noteProduct(auction.productId);
   for (const order of orders) for (const line of order.lines ?? []) noteProduct(line.productId);
   const missingProductIds = [...wantedProductIds].filter((id) => !productById.has(id) && !productByRef.has(id));
+  let extraProducts: typeof products = [];
   if (missingProductIds.length) {
-    const extraProducts = await ProductModel.find({
+    extraProducts = await ProductModel.find({
       $or: [{ _id: { $in: missingProductIds } }, { reference: { $in: missingProductIds } }],
     }).lean();
     for (const product of extraProducts) {
       productById.set(String(product._id), product);
       if (product.reference) productByRef.set(product.reference, product);
     }
+  }
+
+  const pageUserIds = new Set(users.map((u) => String(u._id)));
+  const wantedUsers = new Set<string>();
+  const noteUser = (id?: string | null) => { if (id) wantedUsers.add(String(id)); };
+  for (const auction of auctions) {
+    noteUser(auction.outcome?.winnerId);
+    noteUser(auction.highest?.bidderId);
+  }
+  for (const bid of bids) noteUser(bid.bidderId);
+  for (const order of orders) noteUser(order.userId);
+  for (const ticket of tickets) noteUser(ticket.userId);
+  for (const refund of refunds) noteUser(refund.userId);
+  for (const note of notifications) noteUser(note.userId);
+  for (const row of kycRows) noteUser(String(row.userId));
+  const missingUsers = [...wantedUsers].filter((id) => !pageUserIds.has(id) && /^[a-f0-9]{24}$/i.test(id));
+  if (missingUsers.length) {
+    const extraUsers = await UserModel.find({ _id: { $in: missingUsers }, isDeleted: { $ne: true } }).lean();
+    users.push(...extraUsers);
+  }
+
+  const pageOrderIds = new Set(orders.map((o) => String(o._id)));
+  const wantedOrders = new Set<string>();
+  for (const auction of auctions) if (auction.outcome?.settlementOrderId) wantedOrders.add(String(auction.outcome.settlementOrderId));
+  for (const ticket of tickets) if (ticket.orderId) wantedOrders.add(String(ticket.orderId));
+  for (const refund of refunds) if (refund.orderId) wantedOrders.add(String(refund.orderId));
+  const missingOrders = [...wantedOrders].filter((id) => !pageOrderIds.has(id));
+  if (missingOrders.length) {
+    const extraOrders = await OrderModel.find({ _id: { $in: missingOrders } }).lean<IOrder[]>();
+    orders.push(...extraOrders);
+  }
+  const beforePayment = new Set(['', 'placed', 'accepted', 'quote', 'quoteOk', 'confirmed', 'contract', 'contractMb', 'verification']);
+  for (let i = 0; i < orders.length; i += 1) {
+    const order = orders[i];
+    if (!order || order.source?.kind !== 'auction') continue;
+    const step = order.workflow?.stepKey || '';
+    if (order.workflow?.definition === 'buy.v2' && step && !beforePayment.has(step)) continue;
+    orders[i] = await ordersService.ensureAuctionSettlementWorkflow(String(order._id));
   }
   const orderById = new Map(orders.map((o) => [String(o._id), o]));
   const payByOrder = new Map<string, (typeof payments)[number]>();
@@ -355,7 +396,7 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
     quotesByOrder.set(key, list);
   }
 
-  const customers = users.map((u) => {
+  const allCustomers = users.map((u) => {
     const profile = (u as { profile?: { fullName?: string; companyName?: string; countryCode?: string } }).profile;
     const business = (u as { business?: { name?: string; buyerType?: string; sellerType?: string } }).business;
     const roles = (u as { roles?: string[] }).roles;
@@ -380,9 +421,11 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
       kycRef: (u as { kycReference?: string }).kycReference || '',
     };
   });
-  const custByUser = new Map(customers.map((c) => [c.userId, c]));
+  const custByUser = new Map(allCustomers.map((c) => [c.userId, c]));
+  const customers = allCustomers.filter((c) => pageUserIds.has(c.userId));
+  const joinedCustomers = allCustomers.filter((c) => !pageUserIds.has(c.userId));
 
-  const lots = products.map((p) => {
+  const allLots = products.concat(extraProducts).map((p) => {
     const measured = catalogueQuantity(p);
     const unit = measured.unit;
     const avail = measured.avail;
@@ -413,6 +456,8 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
       version: p.version ?? 0,
     };
   });
+  const lots = allLots.filter((lot) => pageProductIds.has(lot.productId));
+  const joinedLots = allLots.filter((lot) => !pageProductIds.has(lot.productId));
 
   const partnerNameById = new Map(partners.map((p) => [p.partnerId, p.name]));
   const missingPartnerIds = [...shipByOrder.values()].map((s) => s.partnerId).filter((id): id is string => Boolean(id) && !partnerNameById.has(id));
@@ -423,7 +468,7 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
   const quoteRepairs: { id: string; conditions: string }[] = [];
   const sellFileIds = orders.flatMap((o) => [...(o.sell?.photoFileIds ?? []), ...(o.sell?.documentFileIds ?? [])]);
   const sellFileById = await describeAdminFiles(sellFileIds);
-  const ordersOut = orders.map((o) => {
+  const mappedOrders = orders.map((o) => {
     const cu = custByUser.get(o.userId);
     const historyKey = [...(o.stageHistory ?? [])].reverse().find((s) => s.key)?.key;
     const staged = consoleStage(o.side, o.workflow?.stepKey || historyKey, o.status);
@@ -637,6 +682,8 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
     }
     return row;
   });
+  const ordersOut = mappedOrders.filter((row) => pageOrderIds.has(String(row.orderId)));
+  const joinedOrders = mappedOrders.filter((row) => !pageOrderIds.has(String(row.orderId)));
   if (quoteRepairs.length) {
     await Promise.all(quoteRepairs.map((item) => QuotationModel.updateOne({ _id: item.id }, { $set: { conditions: item.conditions } })));
   }
@@ -671,6 +718,7 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
       cancelled: a.status === 'cancelled' ? (a.cancelReason || 'Cancelled') : '',
       closed: a.status === 'ended' || a.status === 'cancelled',
       winner: winner?.id || null,
+      winnerName: winner?.name || null,
       orderId: order?.reference || null,
       nextOffered: false,
       relisted: false,
@@ -721,6 +769,19 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
   }));
 
   const staffById = new Map(staff.map((s) => [String(s._id), s.name] as const).concat(staff.map((s) => [s.publicId, s.name] as const)));
+  const missingStaff = [...new Set(tickets.map((t) => t.assignee?.staffId).filter((id): id is string => typeof id === 'string' && !staffById.has(id)))];
+  if (missingStaff.length) {
+    const extraStaff = await StaffModel.find({
+      $or: [
+        { publicId: { $in: missingStaff } },
+        { _id: { $in: missingStaff.filter((id) => /^[a-f0-9]{24}$/i.test(id)) } },
+      ],
+    }).select('publicId name').lean();
+    for (const person of extraStaff) {
+      staffById.set(String(person._id), person.name);
+      if (person.publicId) staffById.set(person.publicId, person.name);
+    }
+  }
   const threads = tickets.map((t) => {
     const cu = custByUser.get(t.userId);
     const order = t.orderId ? orderById.get(String(t.orderId)) : undefined;
@@ -840,9 +901,12 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
     v: 4,
     live: true,
     lots,
+    joinedLots,
     customers,
+    joinedCustomers,
     kyc,
     orders: ordersOut,
+    joinedOrders,
     auctions: auctionsOut,
     refunds: refundsOut,
     docs,
@@ -963,18 +1027,18 @@ export async function createConsoleLot(input: {
   grade?: string;
   form?: string;
 }) {
-  if (!(input.avail >= 0)) throw unprocessable('Quantity must be zero or more.', { avail: 'Invalid' });
+  if (!(input.avail > 0)) throw unprocessable('Enter a quantity greater than 0.', { avail: 'Must be greater than 0' });
   const reference = await references.listing();
   const availableGrams = gramsFrom(input.unit, input.avail);
-  // A lot filed under a catalogue subcategory takes its place in the hierarchy.
-  const mineralType = await MineralTypeModel.findOne({ slug: input.mineral }).lean();
+  const mineralType = await MineralTypeModel.findOne({ slug: input.mineral.trim() }).lean();
+  if (!mineralType) throw unprocessable('Pick a subcategory from the catalogue.', { mineral: 'Unknown' });
   const doc = await ProductModel.create({
     reference,
     name: input.name,
-    typeSlug: input.mineral,
-    categorySlug: mineralType?.categorySlug ?? 'general',
-    ...(mineralType?.subcategorySlug ? { subcategorySlug: mineralType.subcategorySlug } : {}),
-    mineralCode: mineralType?.mineralCode || input.mineral.replace(/[^a-z0-9]/gi, '').slice(0, 12).toUpperCase() || 'MIN',
+    typeSlug: mineralType.slug,
+    categorySlug: mineralType.categorySlug,
+    ...(mineralType.subcategorySlug ? { subcategorySlug: mineralType.subcategorySlug } : {}),
+    mineralCode: mineralType.mineralCode || mineralType.slug.replace(/[^a-z0-9]/gi, '').slice(0, 12).toUpperCase() || 'MIN',
     form: input.form,
     grade: input.grade,
     origin: { country: 'NG', display: input.origin },
@@ -1000,20 +1064,34 @@ export async function updateConsoleLot(ref: string, patch: {
   minOrder?: number;
   /** Reference price in major currency units per lot unit (or `patch.unit`). */
   referencePrice?: number;
+  form?: string;
+  origin?: string;
+  lab?: string;
+  cert?: string;
 }) {
+  const current = await ProductModel.findOne({ reference: ref }).lean();
+  if (!current) throw notFound('lot/not-found', 'Lot not found');
   const status = patch.status === 'listed' ? 'active' : patch.status === 'sold out' ? 'sold' : patch.status === 'archived' ? 'withdrawn' : patch.status === 'draft' ? 'draft' : undefined;
+  const unit = patch.unit || (['g', 'kg', 't'].includes(current.qty?.unit ?? '') ? (current.qty?.unit as 'g' | 'kg' | 't') : 'g');
   const set: Record<string, unknown> = {};
   if (patch.name) set.name = patch.name;
   if (patch.grade != null) set.grade = patch.grade;
   if (status) set.status = status;
-  if (patch.avail != null) set.availableGrams = gramsFrom(patch.unit || 'g', patch.avail);
-  if (patch.minOrder != null || patch.referencePrice != null) {
-    const current = await ProductModel.findOne({ reference: ref }).lean();
-    if (!current) throw notFound('lot/not-found', 'Lot not found');
-    const unit = patch.unit || (['g', 'kg', 't'].includes(current.qty?.unit ?? '') ? (current.qty?.unit as 'g' | 'kg' | 't') : 'g');
-    if (patch.minOrder != null) set.minOrderGrams = gramsFrom(unit, patch.minOrder);
-    if (patch.referencePrice != null) set.unitPriceMinorE4PerGram = quotedPriceToE4PerGram(patch.referencePrice, unit);
+  if (patch.form !== undefined) set.form = patch.form;
+  if (patch.origin !== undefined) set['origin.display'] = patch.origin;
+  if (patch.lab !== undefined) set['lab.name'] = patch.lab;
+  if (patch.cert !== undefined) set['lab.certificateNo'] = patch.cert;
+  if (patch.avail != null) {
+    if (patch.avail < 0) throw unprocessable('Quantity cannot be negative.', { avail: 'Invalid' });
+    const grams = gramsFrom(unit, patch.avail);
+    set.availableGrams = grams;
+    set['attributes.availableQty'] = patch.avail;
+    set['attributes.unit'] = unit;
+    set['qty.unit'] = unit;
+    set['qty.base'] = grams * 1000;
   }
+  if (patch.minOrder != null) set.minOrderGrams = gramsFrom(unit, patch.minOrder);
+  if (patch.referencePrice != null) set.unitPriceMinorE4PerGram = quotedPriceToE4PerGram(patch.referencePrice, unit);
   const updated = await ProductModel.findOneAndUpdate({ reference: ref }, { $set: set }, { new: true }).lean();
   if (!updated) throw notFound('lot/not-found', 'Lot not found');
   return { reference: updated.reference, status: updated.status };
