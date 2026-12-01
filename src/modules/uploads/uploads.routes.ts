@@ -3,7 +3,7 @@ import { currentUserId } from '../../common/http/actor.js';
 import { ah } from '../../common/http/async-handler.js';
 import { forbidden } from '../../common/errors/app-error.js';
 import { validate } from '../../common/middleware/validate.js';
-import { verifySignedUrl } from '../../common/storage/signed-url.js';
+import { apiBaseFromRequest, createSignedUrl, verifySignedUrl } from '../../common/storage/signed-url.js';
 import { iso } from '../../common/utils/time-display.js';
 import { z } from 'zod';
 import { requireUser } from '../auth/auth.middleware.js';
@@ -29,7 +29,7 @@ export function webUploadsRouter(): Router {
   r.get('/files/:fileId', requireUser, ah(async (req, res) => {
     const fileId = String(req.params.fileId);
     await svc.owned(currentUserId(req), fileId);
-    const signed = svc.signed(fileId);
+    const signed = createSignedUrl('file', fileId, 900, apiBaseFromRequest(req));
     res.json({ fileId, url: signed.url, expiresAt: iso(signed.expiresAt), expiresIn: 900 });
   }));
   return r;

@@ -4,7 +4,7 @@ import multer from 'multer';
 import { z } from 'zod';
 import { AppError, conflict, forbidden, unprocessable } from '../../common/errors/app-error.js';
 import { validate } from '../../common/middleware/validate.js';
-import { createSignedUrl } from '../../common/storage/signed-url.js';
+import { apiBaseFromRequest, createSignedUrl } from '../../common/storage/signed-url.js';
 import { asyncHandler } from '../../common/utils/async-handler.js';
 import { FileModel } from '../../models/file.model.js';
 import { getUserContext, requireUser } from '../auth/auth.middleware.js';
@@ -100,7 +100,7 @@ export function createV2FilesRouter(): Router {
       if (f.scan?.status === 'pending') throw conflict('file/scan-pending', 'File is still being scanned.');
       if (f.scan?.status === 'infected') throw forbidden('file/infected', 'File failed security scan.');
       const ttl = f.purpose === 'kyc' ? 120 : 900;
-      const signed = createSignedUrl('file', fileId, ttl);
+      const signed = createSignedUrl('file', fileId, ttl, apiBaseFromRequest(req));
       res.status(200).json({
         url: signed.url,
         expiresAt: new Date(Date.now() + ttl * 1000).toISOString(),

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { forbidden, notFound } from '../../common/errors/app-error.js';
 import { FileModel } from '../../models/file.model.js';
 import { FileObject } from '../../models/platform.models.js';
-import { openStoredObject } from './object-store.js';
+import { openStoredObject, type StoredRef } from './object-store.js';
 import { verifyFileSignature } from './storage.service.js';
 
 /** Public signed-URL download target (the signature IS the credential; 5 min TTL). */
@@ -42,16 +42,24 @@ storageRouter.get('/storage/files/:fileId', async (req, res, next) => {
     if (!verifyFileSignature(fileId, exp, disp, String(req.query.sig ?? ''))) {
       throw forbidden('auth/forbidden', 'This link is invalid or has expired');
     }
-    const file = await FileObject.findOne({ fileId }).lean();
-    if (!file) throw notFound('resource/not-found', 'File not found');
-    const stream = await openStoredObject({
-      storageKey: file.storageKey,
-      storageProvider: file.storageProvider,
-      storageBucketType: file.storageBucketType,
-      owner: file.owner,
-    });
-    res.setHeader('Content-Type', file.mimeType || file.contentType || 'application/octet-stream');
-    res.setHeader('Content-Disposition', `${disp}; filename="${encodeURIComponent(file.name)}"`);
+    const adminFile = await FileObject.findOne({ fileId }).lean();
+    const customerFile = adminFile ? null : await FileModel.findById(fileId).lean();
+    if (!adminFile && !customerFile) throw notFound('resource/not-found', 'File not found');
+    const ref: StoredRef = adminFile
+      ? {
+          storageKey: adminFile.storageKey,
+          storageProvider: adminFile.storageProvider,
+          storageBucketType: adminFile.storageBucketType,
+          owner: adminFile.owner,
+        }
+      : customerFile!;
+    const stream = await openStoredObject(ref);
+    const contentType = adminFile
+      ? adminFile.mimeType || adminFile.contentType || 'application/octet-stream'
+      : customerFile!.contentType || 'application/octet-stream';
+    const filename = adminFile ? adminFile.name : customerFile!.filename;
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', `${disp}; filename="${encodeURIComponent(filename)}"`);
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');

@@ -116,6 +116,17 @@ describe('upload metadata', () => {
     expect(storedAdmin?.storageProvider).toBe('local');
   });
 
+  it('treats a completed upload on disk as readable even when the provider was never recorded', async () => {
+    const { writeStoredFile } = await import('../../src/modules/storage/storage.service.js');
+    const { storedObjectReadable, storedObjectReady } = await import('../../src/modules/storage/object-store.js');
+    const key = 'cust/usr_legacy/fil_photo/gold.jfif';
+    await writeStoredFile(key, PNG);
+    const row = { storageKey: key, bytes: PNG.length, storageProvider: null as const, uploadStatus: null as const };
+    expect(storedObjectReady(row)).toBe(true);
+    expect(await storedObjectReadable(row)).toBe(true);
+    expect(await storedObjectReadable({ storageKey: 'cust/missing/fil_gone/gold.jfif', bytes: 10 })).toBe(false);
+  });
+
   it('does not keep a file row when the bytes are not a real image', async () => {
     const { uploadsService } = await import('../../src/modules/uploads/uploads.service.js');
     const { FileModel } = await import('../../src/models/file.model.js');

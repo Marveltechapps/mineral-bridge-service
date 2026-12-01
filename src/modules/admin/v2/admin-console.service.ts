@@ -575,7 +575,7 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
                   name: stored?.filename || `sell-photo-${i + 1}.jpg`,
                   label: photoLabels[i % photoLabels.length],
                   fileId: id,
-                  mimeType: ready ? stored?.contentType || '' : '',
+                  mimeType: stored?.contentType || '',
                   url: ready ? stored?.url || '' : '',
                   availability: ready ? 'ready' : 'unavailable',
                 };
@@ -589,7 +589,7 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
                   name,
                   label: name,
                   fileId: id,
-                  mimeType: ready ? stored?.contentType || '' : '',
+                  mimeType: stored?.contentType || '',
                   url: ready ? stored?.url || '' : '',
                   availability: ready ? 'ready' : 'unavailable',
                 };

@@ -103,6 +103,14 @@ export function assertProductionConfig(env: Env): void {
     corsAdminOrigins: env.corsAdminOrigins,
     allowedOrigins: process.env.ALLOWED_ORIGINS,
   });
+  if (env.NODE_ENV === 'production') {
+    if (env.STORAGE_DRIVER !== 's3') {
+      failures.push('STORAGE_DRIVER must be s3 in production. Local disk is not a fallback for customer or admin files.');
+    }
+    if (!env.S3_BUCKET_USER || !env.S3_BUCKET_ADMIN || !env.S3_REGION) {
+      failures.push('S3_BUCKET_USER, S3_BUCKET_ADMIN and AWS_REGION are required in production.');
+    }
+  }
   if (failures.length) {
     throw new Error(`Refusing to start in production:\n${failures.map((f) => `- ${f}`).join('\n')}`);
   }

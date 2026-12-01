@@ -4,7 +4,7 @@ import { FileModel } from '../../../models/file.model.js';
 import type { IFileObject } from '../../../models/file.model.js';
 import { KycDocumentModel } from '../../kyc/kyc.model.js';
 import { isKycStorageKey } from '../../storage/buckets.js';
-import { openStoredObject, storedObjectReady } from '../../storage/object-store.js';
+import { openStoredObject, storedObjectReadable } from '../../storage/object-store.js';
 import { absoluteStoragePath, openStoredFile } from '../../storage/storage.service.js';
 import { existsSync } from 'node:fs';
 
@@ -24,9 +24,21 @@ export function storageKeyReady(storageKey: string | undefined | null): boolean 
   }
 }
 
-function fileReady(file: IFileObject | null | undefined): boolean {
-  if (!file) return false;
-  return storedObjectReady(file);
+async function readableCopy(file: IFileObject | null | undefined): Promise<IFileObject | null> {
+  if (!file) return null;
+  if (await storedObjectReadable(file)) return file;
+  if (!file.checksum || !file.ownerId || !(file.bytes > 0)) return null;
+  const siblings = await FileModel.find({
+    ownerId: file.ownerId,
+    checksum: file.checksum,
+    bytes: { $gt: 0 },
+    _id: { $ne: file._id },
+    deletedAt: null,
+  }).lean();
+  for (const sibling of siblings) {
+    if (await storedObjectReadable(sibling)) return sibling;
+  }
+  return null;
 }
 
 function kycCaptureKey(userId: string, fileId: string, mimeType?: string): string | null {
@@ -59,25 +71,23 @@ export async function describeAdminFiles(fileIds: string[]): Promise<Map<string,
   ]);
   const fileById = new Map(stored.map((file) => [file._id, file]));
   const kycById = new Map(kycDocs.map((doc) => [doc.fileId, doc]));
-  for (const fileId of ids) {
+  await Promise.all(ids.map(async (fileId) => {
     const file = fileById.get(fileId);
     const kyc = kycById.get(fileId);
     const kycFile = Boolean(kyc) || file?.purpose === 'kyc' || file?.refType === 'kyc' || isKycStorageKey(file?.storageKey);
-    let ready = fileReady(file);
-    if (!ready && kyc?.userId) {
-      ready = Boolean(kycCaptureKey(String(kyc.userId), fileId, kyc.mimeType || file?.contentType));
-    }
-    const contentType = file?.contentType || kyc?.mimeType || 'application/octet-stream';
+    const source = await readableCopy(file ?? null);
+    const ready = Boolean(source) || (Boolean(kyc?.userId) && Boolean(kycCaptureKey(String(kyc?.userId), fileId, kyc?.mimeType || file?.contentType)));
+    const contentType = source?.contentType || file?.contentType || kyc?.mimeType || 'application/octet-stream';
     out.set(fileId, {
       fileId,
       filename: file?.filename || kyc?.originalName || fileId,
       contentType,
-      bytes: file?.bytes || 0,
+      bytes: source?.bytes || file?.bytes || 0,
       ready,
       kyc: Boolean(kycFile),
       url: ready ? `/v2/admin/files/${encodeURIComponent(fileId)}/content` : '',
     });
-  }
+  }));
   return out;
 }
 
@@ -91,13 +101,14 @@ export async function openAdminFile(fileId: string): Promise<{
   const file = await FileModel.findById(fileId).lean();
   const kyc = await KycDocumentModel.findOne({ fileId, discardedAt: null }).select('userId mimeType originalName').lean();
   const kycFile = Boolean(kyc) || file?.purpose === 'kyc' || file?.refType === 'kyc' || isKycStorageKey(file?.storageKey);
-  if (file && fileReady(file)) {
+  const source = await readableCopy(file);
+  if (source) {
     return {
-      contentType: file.contentType || 'application/octet-stream',
-      filename: file.filename || fileId,
-      bytes: file.bytes,
+      contentType: file?.contentType || source.contentType || 'application/octet-stream',
+      filename: file?.filename || source.filename || fileId,
+      bytes: source.bytes || file?.bytes || 0,
       kyc: kycFile,
-      stream: await openStoredObject(file),
+      stream: await openStoredObject(source),
     };
   }
   if (kyc?.userId) {

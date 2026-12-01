@@ -4,11 +4,13 @@ import type { Readable } from 'node:stream';
 import { loadEnv } from '../../config/env.js';
 import { bucketForRecord, type BucketHint, type StorageBucketType } from './buckets.js';
 import { absoluteStoragePath, openStoredFile, writeStoredFile } from './storage.service.js';
+import { AppError } from '../../common/errors/app-error.js';
 import {
   deleteAdminFile,
   deleteUserFile,
   getAdminFile,
   getUserFile,
+  headStoredFile,
   uploadAdminFile,
   uploadUserFile,
 } from './s3.store.js';
@@ -66,19 +68,36 @@ export async function deleteStoredBytes(input: { bucket: StorageBucketType; key:
   await rm(absoluteStoragePath(input.key), { force: true });
 }
 
-/** Opens the object named by metadata. S3 records are read from the recorded bucket. Local files stay on disk. */
+function otherBucket(bucket: StorageBucketType): StorageBucketType {
+  return bucket === 'ADMIN' ? 'USER' : 'ADMIN';
+}
+
+async function openBucket(bucket: StorageBucketType, key: string): Promise<Readable | null> {
+  try {
+    const opened = bucket === 'ADMIN' ? await getAdminFile(key) : await getUserFile(key);
+    return opened.stream;
+  } catch (err) {
+    if (err instanceof AppError && (err.status === 404 || err.code === 'file/not-found')) return null;
+    throw err;
+  }
+}
+
+/**
+ * Opens the object named by metadata.
+ * A completed upload is readable from the local disk or from either private bucket.
+ * Older rows omit storageProvider, and some customer objects were stored on the admin bucket.
+ */
 export async function openStoredObject(file: StoredRef): Promise<Readable> {
-  if (file.storageProvider === 's3') {
-    const bucket = bucketForRecord(file);
-    const opened = bucket === 'ADMIN' ? await getAdminFile(file.storageKey) : await getUserFile(file.storageKey);
-    return opened.stream;
+  const onDisk = localExists(file.storageKey);
+  if (onDisk && file.storageProvider !== 's3') return openStoredFile(file.storageKey);
+  if (file.storageProvider === 's3' || loadEnv().STORAGE_DRIVER === 's3') {
+    const primary = bucketForRecord(file);
+    const fromPrimary = await openBucket(primary, file.storageKey);
+    if (fromPrimary) return fromPrimary;
+    const fromOther = await openBucket(otherBucket(primary), file.storageKey);
+    if (fromOther) return fromOther;
   }
-  if (localExists(file.storageKey)) return openStoredFile(file.storageKey);
-  if (loadEnv().STORAGE_DRIVER === 's3') {
-    const bucket = bucketForRecord(file);
-    const opened = bucket === 'ADMIN' ? await getAdminFile(file.storageKey) : await getUserFile(file.storageKey);
-    return opened.stream;
-  }
+  if (onDisk) return openStoredFile(file.storageKey);
   return openStoredFile(file.storageKey);
 }
 
@@ -89,9 +108,24 @@ export async function readStoredBytes(file: StoredRef): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-export function storedObjectReady(file: StoredRef & { bytes?: number; deletedAt?: Date | null; uploadStatus?: string | null }): boolean {
-  if (!file.storageKey || file.deletedAt || !(file.bytes && file.bytes > 0)) return false;
-  if (file.uploadStatus === 'failed' || file.uploadStatus === 'pending') return false;
+type ReadyFile = StoredRef & { bytes?: number; deletedAt?: Date | null; uploadStatus?: string | null };
+
+function completedUpload(file: ReadyFile | null | undefined): file is ReadyFile {
+  return Boolean(file?.storageKey) && !file?.deletedAt && Boolean(file?.bytes && file.bytes > 0) && file?.uploadStatus !== 'failed' && file?.uploadStatus !== 'pending';
+}
+
+export function storedObjectReady(file: ReadyFile): boolean {
+  if (!completedUpload(file)) return false;
   if (file.storageProvider === 's3') return true;
   return localExists(file.storageKey);
+}
+
+/** True when the bytes can actually be streamed. Checks disk, then both private buckets. */
+export async function storedObjectReadable(file: ReadyFile): Promise<boolean> {
+  if (!completedUpload(file)) return false;
+  if (localExists(file.storageKey)) return true;
+  if (file.storageProvider !== 's3' && loadEnv().STORAGE_DRIVER !== 's3') return false;
+  const primary = bucketForRecord(file);
+  if (await headStoredFile(primary, file.storageKey)) return true;
+  return headStoredFile(otherBucket(primary), file.storageKey);
 }
