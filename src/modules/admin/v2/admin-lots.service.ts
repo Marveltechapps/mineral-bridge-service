@@ -6,7 +6,6 @@
  * Stock changes are compare-and-set on the stored grams and each one writes an audit row with the
  * reason, which the console reads back as the lot's movement history.
  */
-import { readFile } from 'node:fs/promises';
 import { conflict, notFound, unprocessable } from '../../../common/errors/app-error.js';
 import { loadEnv } from '../../../config/env.js';
 import { opaqueId } from '../../../common/utils/ids.js';
@@ -16,7 +15,7 @@ import { ProductModel, type IProduct } from '../../../models/catalog.model.js';
 import { AuditLog } from '../../audit/audit.model.js';
 import { recordAudit } from '../../audit/audit.service.js';
 import { canonicalDocumentType } from '../../catalog/product-documents.js';
-import { absoluteStoragePath } from '../../storage/storage.service.js';
+import { readStoredBytes } from '../../storage/object-store.js';
 import { uploadsService } from '../../uploads/uploads.service.js';
 
 export type LotStaff = { id: string; name: string; publicId?: string };
@@ -119,6 +118,9 @@ async function storeUpload(
     bytes: bytes.length,
     refType: 'product',
     refId: String(lot._id),
+  }, {
+    bucket: 'ADMIN',
+    area: isImage ? 'catalogue-product' : 'document',
   });
   const stored = await uploadsService.receive(target.file._id, bytes, contentType);
   await FileModel.updateOne(
@@ -343,7 +345,7 @@ export async function downloadLotMedia(ref: string, mediaId: string) {
   if (!fileId) throw notFound('lot/media-not-found', 'That file is not stored in the platform.');
   const file = await FileModel.findOne({ _id: fileId, deletedAt: null }).lean();
   if (!file || !file.bytes) throw notFound('lot/media-not-found', 'The stored file is missing.');
-  const data = await readFile(absoluteStoragePath(file.storageKey));
+  const data = await readStoredBytes(file);
   return { id: mediaId, fileId, filename: file.filename, contentType: file.contentType, bytes: data.length, contentBase64: data.toString('base64') };
 }
 

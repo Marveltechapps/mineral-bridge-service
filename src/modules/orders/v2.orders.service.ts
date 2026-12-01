@@ -402,8 +402,8 @@ export const v2OrdersService = {
     if (input.kind === 'sell') filter.side = 'sell';
     if (input.kind === 'auction') filter['source.kind'] = 'auction';
     if (input.actionNeeded) filter['workflow.owner'] = 'customer';
-    if (input.state === 'open') filter.status = { $nin: ['completed', 'cancelled', 'rejected'] };
-    if (input.state === 'done') filter.status = { $in: ['completed'] };
+    if (input.state === 'open') filter.status = { $nin: ['completed', 'received', 'cancelled', 'rejected'] };
+    if (input.state === 'done') filter.status = { $in: ['completed', 'received'] };
     if (input.state === 'cancelled') filter.status = { $in: ['cancelled', 'rejected'] };
 
     const limit = input.limit ?? 20;

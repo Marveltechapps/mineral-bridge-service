@@ -11,7 +11,14 @@ export interface IFileObject {
   contentType: string;
   bytes: number;
   storageKey: string;
+  /** `local` or `s3`. Absent on rows written before the S3 driver. */
+  storageProvider?: 'local' | 's3';
+  /** Which bucket holds the object. The client never chooses this. */
+  storageBucketType?: 'USER' | 'ADMIN';
   checksum?: string;
+  /** Same value as `bytes`. Kept so file metadata has an explicit fileSize. */
+  fileSize?: number;
+  uploadStatus?: 'pending' | 'complete' | 'failed';
   /** Private files are served only through short-lived signed URLs. */
   visibility: 'private' | 'public';
   refType?: string;
@@ -34,7 +41,11 @@ export const FileModel = defineModel<IFileObject>(
     contentType: { type: String, required: true },
     bytes: { type: Number, required: true },
     storageKey: { type: String, required: true },
+    storageProvider: { type: String, enum: ['local', 's3'] },
+    storageBucketType: { type: String, enum: ['USER', 'ADMIN'] },
     checksum: String,
+    fileSize: Number,
+    uploadStatus: { type: String, enum: ['pending', 'complete', 'failed'] },
     visibility: { type: String, enum: ['private', 'public'], default: 'private' },
     refType: String,
     refId: String,

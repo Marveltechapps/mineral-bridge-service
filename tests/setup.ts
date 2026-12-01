@@ -13,6 +13,10 @@ process.env.LOG_LEVEL = process.env.LOG_LEVEL ?? 'silent';
 process.env.OTP_PROVIDER = 'fake';
 process.env.EMAIL_PROVIDER = 'fake';
 process.env.COOKIE_SECURE = 'false';
+// Automated tests stay on local disk and the in-memory database. A developer .env may
+// point STORAGE_DRIVER at S3; dotenv will not override this value. Live bucket checks
+// run from scripts/verify-s3-buckets.ts, which does not load this file.
+process.env.STORAGE_DRIVER = 'local';
 
 type ReplSet = import('mongodb-memory-server').MongoMemoryReplSet;
 let replSet: ReplSet | null = null;

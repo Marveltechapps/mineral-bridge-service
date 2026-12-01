@@ -6,7 +6,7 @@ import { Order } from '../../../models/trading.models.js';
 import { StaffModel } from '../../staff/staff.model.js';
 import { AuditLog } from '../../audit/audit.model.js';
 import { AUDIT_SORT, auditEntryDto, buildAuditFilter } from '../../audit/audit.query.js';
-import { writeStoredFile } from '../../storage/storage.service.js';
+import { putStoredBytes } from '../../storage/object-store.js';
 import { buildOrderFilter, ORDER_STAGE_LABEL } from '../orders/orders.service.js';
 import { toCsv } from '../shared/http.js';
 import { loadStaffMap, loadUserMap } from '../shared/refs.js';
@@ -50,8 +50,13 @@ export async function runExportJob(exportId: string): Promise<void> {
         docs.map((o) => [o.orderId, o.side, o.mineral?.name, users.get(o.counterpartyId)?.name, outQty(o.quantity)?.value, o.quantity?.unit, ORDER_STAGE_LABEL[o.stage as keyof typeof ORDER_STAGE_LABEL], staff.get(o.agentId)?.name, o.openedAt]),
       );
     }
-    const storageKey = `exports/${exportId}.${job.format === 'jsonl' ? 'jsonl' : 'csv'}`;
-    await writeStoredFile(storageKey, body);
+    const storageKey = `reports/${exportId}.${job.format === 'jsonl' ? 'jsonl' : 'csv'}`;
+    await putStoredBytes({
+      bucket: 'ADMIN',
+      key: storageKey,
+      body: Buffer.from(body),
+      contentType: job.format === 'jsonl' ? 'application/x-ndjson' : 'text/csv',
+    });
     await ExportJob.updateOne({ exportId }, { $set: { status: 'ready', rowCount: rows, storageKey } });
     const requester = await StaffModel.findOne({ publicId: job.requestedBy }).lean();
     if (requester) {

@@ -71,7 +71,7 @@ describe('otpPolicy', () => {
   });
 
   it('uses the contract resend cooldowns', () => {
-    expect(otpPolicy('mobile').resendCooldownSeconds).toBe(42);
+    expect(otpPolicy('mobile').resendCooldownSeconds).toBe(30);
     expect(otpPolicy('web').resendCooldownSeconds).toBe(30);
   });
 });

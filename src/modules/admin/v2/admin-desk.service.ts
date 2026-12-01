@@ -3,7 +3,6 @@
  * Each function writes the canonical collection and refuses when the record
  * or the transition is not valid.
  */
-import { readFile } from 'node:fs/promises';
 import { conflict, notFound, unprocessable } from '../../../common/errors/app-error.js';
 import { nextSequence, references } from '../../../common/utils/references.js';
 import { now } from '../../../common/utils/clock.js';
@@ -22,7 +21,7 @@ import { IssuedDocumentModel } from '../../../models/workflow.model.js';
 import { recordAudit } from '../../audit/audit.service.js';
 import { supportService } from '../../support/support.service.js';
 import { notifyUser } from '../../notifications/notifications.service.js';
-import { absoluteStoragePath } from '../../storage/storage.service.js';
+import { readStoredBytes } from '../../storage/object-store.js';
 import { uploadsService } from '../../uploads/uploads.service.js';
 import { v2DocumentsService } from '../../documents/v2.documents.service.js';
 import type { IssuedDocumentType } from '../../../models/workflow.model.js';
@@ -138,6 +137,9 @@ export async function uploadDocument(input: {
     bytes: bytes.length,
     refType: order ? 'order' : 'document',
     refId: order ? String(order._id) : input.number,
+  }, {
+    bucket: 'ADMIN',
+    area: input.type === 'inspection_report' ? 'inspection' : 'document',
   });
   const stored = await uploadsService.receive(target.file._id, bytes, contentType);
   await FileModel.updateOne(
@@ -175,7 +177,7 @@ export async function downloadDocument(number: string) {
     const file = await FileModel.findById(doc.fileId).lean();
     if (file?.bytes && file.storageKey) {
       try {
-        const data = await readFile(absoluteStoragePath(file.storageKey));
+        const data = await readStoredBytes(file);
         return {
           number: doc.number,
           fileId: file._id,

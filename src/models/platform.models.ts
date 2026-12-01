@@ -8,14 +8,22 @@ const opts = { timestamps: true } as const;
 const fileSchema = new Schema<any>(
   {
     fileId: { type: String, required: true, unique: true },
+    ownerId: String,
     name: { type: String, required: true },
     mimeType: { type: String, default: 'application/octet-stream' },
+    contentType: String,
     sizeBytes: { type: Number, default: 0 },
+    fileSize: Number,
     storageKey: { type: String, required: true },
+    storageProvider: { type: String, enum: ['local', 's3'] },
+    storageBucketType: { type: String, enum: ['USER', 'ADMIN'] },
+    checksum: String,
+    uploadStatus: { type: String, enum: ['pending', 'complete', 'failed'] },
     /** Owning record → decides which module permission is needed to open it (#17). */
     owner: refSchema,
     uploadedBy: String,
     uploadedAt: { type: Date, default: Date.now },
+    deletedAt: Date,
     ...timestampFields,
   },
   opts,

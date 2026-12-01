@@ -131,6 +131,8 @@ describe('customer sell listing is visible to the operations desk', () => {
     expect(adminOrder?.documents).toEqual([
       expect.objectContaining({ name: 'Photo 1', fileId: 'fil_sellphoto01' }),
     ]);
+    const customerOrder = await OrderModel.findOne({ reference: listing?.reference }).lean();
+    expect(customerOrder?.sell?.photoFileIds).toEqual(['fil_sellphoto01']);
     expect(await FileObject.countDocuments({ fileId: 'fil_sellphoto01' })).toBe(1);
     const seller = await User.findOne({ userId }).lean();
     expect(seller?.name).toBe('Dhanasekar');

@@ -48,7 +48,7 @@ export function otpPolicy(client: OtpClient): OtpPolicy {
         codeLength: 4,
         // Doc 12/18 F8: customer OTP window is 10 minutes (legacy /v1 mobile still used env TTL).
         ttlSeconds: Math.max(env.OTP_TTL_SECONDS, 600),
-        resendCooldownSeconds: 42,
+        resendCooldownSeconds: 30,
         maxAttempts: env.OTP_MAX_ATTEMPTS,
         maxPerDestinationPerWindow: env.OTP_MAX_PER_PHONE_15MIN,
         maxPerIpPerWindow: env.OTP_MAX_PER_IP_15MIN,

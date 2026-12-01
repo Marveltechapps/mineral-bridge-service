@@ -40,7 +40,10 @@ const envSchema = z.object({
   STORAGE_DRIVER: z.enum(['local', 's3']).default('local'),
   STORAGE_LOCAL_ROOT: z.string().default('./uploads'),
   STORAGE_SIGNED_URL_TTL_SECONDS: z.coerce.number().int().positive().default(900),
+  /** Legacy single-bucket name. Used only as a fallback for S3_BUCKET_USER. */
   S3_BUCKET: z.string().optional(),
+  S3_BUCKET_USER: z.string().optional(),
+  S3_BUCKET_ADMIN: z.string().optional(),
   S3_REGION: z.string().optional(),
   S3_ACCESS_KEY_ID: z.string().optional(),
   S3_SECRET_ACCESS_KEY: z.string().optional(),
@@ -278,6 +281,15 @@ export function loadEnv(): Env {
   if (!process.env.MONGODB_URI && process.env.MONGO_URI) {
     process.env.MONGODB_URI = process.env.MONGO_URI;
   }
+  // Accept the AWS SDK's own variable names. Values already set as S3_* win.
+  if (!process.env.S3_REGION && process.env.AWS_REGION) process.env.S3_REGION = process.env.AWS_REGION;
+  if (!process.env.S3_ACCESS_KEY_ID && process.env.AWS_ACCESS_KEY_ID) {
+    process.env.S3_ACCESS_KEY_ID = process.env.AWS_ACCESS_KEY_ID;
+  }
+  if (!process.env.S3_SECRET_ACCESS_KEY && process.env.AWS_SECRET_ACCESS_KEY) {
+    process.env.S3_SECRET_ACCESS_KEY = process.env.AWS_SECRET_ACCESS_KEY;
+  }
+  if (!process.env.S3_BUCKET_USER && process.env.S3_BUCKET) process.env.S3_BUCKET_USER = process.env.S3_BUCKET;
   // Signed file URLs must hit the process that is actually listening. An unset
   // public origin follows PORT. The default port is 5001, the same origin the
   // dashboard probes (API_BASE_URL, default http://127.0.0.1:5001).

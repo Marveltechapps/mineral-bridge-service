@@ -1,8 +1,9 @@
-import { mkdir, writeFile } from 'node:fs/promises';
-import path from 'node:path';
 import { AppError, unprocessable } from '../../common/errors/app-error.js';
 import { IdPrefixes, opaqueId } from '../../common/utils/ids.js';
 import { loadEnv } from '../../config/env.js';
+import { FileModel } from '../../models/file.model.js';
+import { buildStorageKey } from '../storage/buckets.js';
+import { deleteStoredBytes, putStoredBytes } from '../storage/object-store.js';
 import type { KycDocKind } from './kyc.types.js';
 
 export const KYC_MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -57,26 +58,67 @@ const EXT: Record<DetectedMime, string> = {
 };
 
 /**
- * Local-disk store under `STORAGE_LOCAL_ROOT/kyc/<userId>/`. The file name is a server-generated id —
- * the client-supplied name is never used on disk (no traversal). The S3 driver belongs to the
- * files module; until it is wired, `STORAGE_DRIVER=s3` answers 503 rather than writing to local disk
- * on a host where that would be silently ephemeral.
+ * Customer KYC bytes go to the user bucket (`S3_BUCKET_USER` when `STORAGE_DRIVER=s3`).
+ * The file name is a server-generated id. The client-supplied name is never used as the key.
+ * A failed write does not leave a file row.
  */
 export class LocalKycFileStore implements KycFileStore {
   async save(input: { userId: string; buffer: Buffer; mimeType: DetectedMime }): Promise<StoredKycFile> {
     const env = loadEnv();
-    if (env.STORAGE_DRIVER !== 'local') {
+    const fileId = opaqueId(IdPrefixes.file);
+    const filename = `capture.${EXT[input.mimeType]}`;
+    const storageKey =
+      env.STORAGE_DRIVER === 's3'
+        ? buildStorageKey({
+            bucket: 'USER',
+            ownerId: input.userId,
+            fileId,
+            filename,
+            purpose: 'kyc',
+            area: 'kyc',
+          })
+        : `kyc/${input.userId}/${fileId}.${EXT[input.mimeType]}`;
+    let written = false;
+    try {
+      const stored = await putStoredBytes({
+        bucket: 'USER',
+        key: storageKey,
+        body: input.buffer,
+        contentType: input.mimeType,
+      });
+      written = true;
+      await FileModel.create({
+        _id: fileId,
+        ownerId: input.userId,
+        owner: { type: 'user', id: input.userId },
+        purpose: 'kyc',
+        filename,
+        contentType: input.mimeType,
+        bytes: stored.bytes,
+        fileSize: stored.bytes,
+        storageKey,
+        storageProvider: stored.provider,
+        storageBucketType: 'USER',
+        checksum: stored.checksum,
+        uploadStatus: 'complete',
+        visibility: 'private',
+        refType: 'kyc',
+        uploadedBy: { kind: 'user', id: input.userId },
+        scan: { status: 'clean', at: new Date() },
+      });
+      return { fileId, sizeBytes: stored.bytes, mimeType: input.mimeType };
+    } catch (err) {
+      if (written) {
+        await deleteStoredBytes({ bucket: 'USER', key: storageKey, provider: env.STORAGE_DRIVER }).catch(() => undefined);
+      }
+      await FileModel.deleteOne({ _id: fileId, uploadStatus: { $ne: 'complete' } }).catch(() => undefined);
+      if (err instanceof AppError) throw err;
       throw new AppError({
         status: 503,
         code: 'server/unavailable',
         message: 'Document storage is not available right now.',
       });
     }
-    const fileId = opaqueId(IdPrefixes.file);
-    const dir = path.resolve(env.STORAGE_LOCAL_ROOT, 'kyc', input.userId);
-    await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, `${fileId}.${EXT[input.mimeType]}`), input.buffer, { flag: 'wx' });
-    return { fileId, sizeBytes: input.buffer.length, mimeType: input.mimeType };
   }
 }
 

@@ -8,6 +8,8 @@ import { references } from '../../common/utils/references.js';
 import { logger } from '../../config/logger.js';
 import { auctionHub } from '../../realtime/auction-hub.js';
 import { AuctionModel, type AuctionStatus, type BidKind, type IAuction, type IBid } from '../../models/auction.model.js';
+import { ProductModel } from '../../models/catalog.model.js';
+import { productCatalogImage } from '../catalog/product.mapper.js';
 import { recordAudit } from '../audit/audit.service.js';
 import { notifyUser } from '../notifications/notifications.service.js';
 import { ordersService } from '../orders/orders.service.js';
@@ -17,6 +19,45 @@ import type { EffectiveState } from './auction.rules.js';
 import { auctionsRepository as repo } from './auctions.repository.js';
 
 export type ListState = 'live' | 'upcoming' | 'ended';
+
+const httpImage = (url?: string | null): string | null => (url && /^https?:\/\//i.test(url) ? url : null);
+
+/** Auction cards use the auction photo, then the linked lot's catalogue image (S3 or the public lot-media URL). */
+async function applyCoverImages(rows: IAuction[]): Promise<void> {
+  const missing = rows.filter((a) => !httpImage(a.imageUrl) && a.productId);
+  const ids = [...new Set(missing.map((a) => String(a.productId)))];
+  if (!ids.length) {
+    for (const a of rows) {
+      const own = httpImage(a.imageUrl);
+      if (own) a.imageUrl = own;
+    }
+    return;
+  }
+  const objectIds = ids.filter((id) => /^[a-f0-9]{24}$/i.test(id));
+  const products = await ProductModel.find({
+    $or: [...(objectIds.length ? [{ _id: { $in: objectIds } }] : []), { reference: { $in: ids } }],
+  })
+    .select('_id reference imageUrl media')
+    .lean();
+  const byKey = new Map<string, string>();
+  for (const p of products) {
+    const url = productCatalogImage(p);
+    if (!url) continue;
+    byKey.set(String(p._id), url);
+    if (p.reference) byKey.set(p.reference, url);
+  }
+  for (const a of rows) {
+    const cover = httpImage(a.imageUrl) || (a.productId ? byKey.get(String(a.productId)) : undefined);
+    if (cover) a.imageUrl = cover;
+  }
+}
+
+async function lotCover(productId?: string): Promise<string | undefined> {
+  if (!productId) return undefined;
+  const objectId = /^[a-f0-9]{24}$/i.test(productId);
+  const p = await ProductModel.findOne(objectId ? { $or: [{ _id: productId }, { reference: productId }] } : { reference: productId }).select('imageUrl media').lean();
+  return p ? productCatalogImage(p) ?? undefined : undefined;
+}
 
 export type PlaceBidResult = {
   bid: { id: string; amountMinor: number; currency: string; placedAt: string; kind: BidKind; leading: boolean };
@@ -96,6 +137,7 @@ export const auctionsService = {
     const currency = input.currency ?? 'USD';
     if (input.closesAt <= input.opensAt) throw unprocessable('closesAt must be after opensAt', { closesAt: 'Must be after opensAt' });
     const inc = input.minimumIncrementMinor;
+    const imageUrl = httpImage(input.imageUrl) ?? (await lotCover(input.productId));
     return repo.insert({
       reference: await references.auction(),
       name: input.name,
@@ -104,7 +146,7 @@ export const auctionsService = {
       grade: input.grade,
       origin: input.origin,
       description: input.description,
-      imageUrl: input.imageUrl,
+      imageUrl,
       assured: input.assured ?? false,
       currency,
       startingBid: { amountMinor: input.startingBidMinor, currency },
@@ -174,7 +216,9 @@ export const auctionsService = {
   async get(auctionId: string): Promise<IAuction> {
     const a = await repo.findById(auctionId);
     if (!a) throw notFound('auction/not-found', 'Auction not found');
-    return this.ensureFinalized(a);
+    const settled = await this.ensureFinalized(a);
+    await applyCoverImages([settled]);
+    return settled;
   },
 
   /** Lazily settle an auction whose clock has run out (idempotent; also run by the sweeper). */
@@ -450,6 +494,7 @@ export const auctionsService = {
     const states = q.states.length ? q.states : (['live'] as ListState[]);
     const filter: FilterQuery<IAuction> = states.length === 1 ? stateFilter(states[0]!, at) : { $or: states.map((s) => stateFilter(s, at)) };
     const { rows, total } = await repo.list(filter, sortFor(states[0]!), q.skip, q.limit);
+    await applyCoverImages(rows);
     const [live, upcoming, ended] = await Promise.all((['live', 'upcoming', 'ended'] as ListState[]).map((s) => repo.count(stateFilter(s, at))));
     return { rows, total, counts: { live: live ?? 0, upcoming: upcoming ?? 0, ended: ended ?? 0 } };
   },
@@ -470,7 +515,9 @@ export const auctionsService = {
 
   async myBids(userId: string, filter: 'active' | 'won' | 'lost' | undefined, skip: number, limit: number) {
     const entries = await repo.auctionsBidOn(userId);
-    const auctions = new Map((await repo.findMany(entries.map((e) => e.auctionId))).map((a) => [a._id, a]));
+    const found = await repo.findMany(entries.map((e) => e.auctionId));
+    await applyCoverImages(found);
+    const auctions = new Map(found.map((a) => [a._id, a]));
     const rows: { auction: IAuction; yourBidMinor: number; status: 'leading' | 'outbid' | 'won' | 'lost' | 'reserve_not_met' | 'closed' }[] = [];
     for (const e of entries) {
       let a = auctions.get(e.auctionId);

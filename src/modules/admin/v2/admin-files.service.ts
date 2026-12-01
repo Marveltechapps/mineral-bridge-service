@@ -1,10 +1,12 @@
-import { existsSync } from 'node:fs';
-import type { ReadStream } from 'node:fs';
-import { createReadStream } from 'node:fs';
+import type { Readable } from 'node:stream';
 import path from 'node:path';
 import { FileModel } from '../../../models/file.model.js';
+import type { IFileObject } from '../../../models/file.model.js';
 import { KycDocumentModel } from '../../kyc/kyc.model.js';
+import { isKycStorageKey } from '../../storage/buckets.js';
+import { openStoredObject, storedObjectReady } from '../../storage/object-store.js';
 import { absoluteStoragePath, openStoredFile } from '../../storage/storage.service.js';
+import { existsSync } from 'node:fs';
 
 const EXT_BY_MIME: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -20,6 +22,11 @@ export function storageKeyReady(storageKey: string | undefined | null): boolean 
   } catch {
     return false;
   }
+}
+
+function fileReady(file: IFileObject | null | undefined): boolean {
+  if (!file) return false;
+  return storedObjectReady(file);
 }
 
 function kycCaptureKey(userId: string, fileId: string, mimeType?: string): string | null {
@@ -55,8 +62,8 @@ export async function describeAdminFiles(fileIds: string[]): Promise<Map<string,
   for (const fileId of ids) {
     const file = fileById.get(fileId);
     const kyc = kycById.get(fileId);
-    const kycFile = Boolean(kyc) || file?.purpose === 'kyc' || file?.refType === 'kyc' || file?.storageKey?.startsWith('kyc/');
-    let ready = Boolean(file && file.bytes > 0 && !file.deletedAt && storageKeyReady(file.storageKey));
+    const kycFile = Boolean(kyc) || file?.purpose === 'kyc' || file?.refType === 'kyc' || isKycStorageKey(file?.storageKey);
+    let ready = fileReady(file);
     if (!ready && kyc?.userId) {
       ready = Boolean(kycCaptureKey(String(kyc.userId), fileId, kyc.mimeType || file?.contentType));
     }
@@ -79,18 +86,18 @@ export async function openAdminFile(fileId: string): Promise<{
   filename: string;
   bytes: number;
   kyc: boolean;
-  stream: ReadStream;
+  stream: Readable;
 } | null> {
   const file = await FileModel.findById(fileId).lean();
   const kyc = await KycDocumentModel.findOne({ fileId, discardedAt: null }).select('userId mimeType originalName').lean();
-  const kycFile = Boolean(kyc) || file?.purpose === 'kyc' || file?.refType === 'kyc' || Boolean(file?.storageKey?.startsWith('kyc/'));
-  if (file && file.bytes > 0 && !file.deletedAt && storageKeyReady(file.storageKey)) {
+  const kycFile = Boolean(kyc) || file?.purpose === 'kyc' || file?.refType === 'kyc' || isKycStorageKey(file?.storageKey);
+  if (file && fileReady(file)) {
     return {
       contentType: file.contentType || 'application/octet-stream',
       filename: file.filename || fileId,
       bytes: file.bytes,
       kyc: kycFile,
-      stream: createReadStream(absoluteStoragePath(file.storageKey)),
+      stream: await openStoredObject(file),
     };
   }
   if (kyc?.userId) {

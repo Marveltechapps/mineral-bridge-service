@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { AppError, notFound } from '../../common/errors/app-error.js';
+import { notFound } from '../../common/errors/app-error.js';
 import { safeEqual } from '../../common/utils/crypto.js';
 import { loadEnv } from '../../config/env.js';
 
@@ -16,13 +16,8 @@ function sign(fileId: string, exp: number, disposition: string): string {
 
 export function signFileUrl(fileId: string, disposition: 'inline' | 'attachment' = 'inline') {
   const env = loadEnv();
-  if (env.STORAGE_DRIVER !== 'local') {
-    throw new AppError({
-      status: 503,
-      code: 'storage/s3-unavailable',
-      message: 'S3 URL signing is not bundled in this build. Set STORAGE_DRIVER=local or add an S3 presigner.',
-    });
-  }
+  // The signature is the credential. The API streams the object, so the bucket stays private
+  // for both the local driver and S3. KYC files are not given a public S3 URL.
   const ttl = Math.min(env.STORAGE_SIGNED_URL_TTL_SECONDS, SIGNED_URL_TTL_SECONDS);
   const exp = Math.floor(Date.now() / 1000) + ttl;
   const sig = sign(fileId, exp, disposition);

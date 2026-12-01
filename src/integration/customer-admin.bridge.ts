@@ -101,10 +101,17 @@ export async function mirrorCustomerFileForReview(input: {
       {
         $set: {
           fileId: input.fileId,
+          ownerId: customer.ownerId || input.userId,
           name: customer.filename || input.name,
           mimeType: customer.contentType || input.mimeType || 'application/octet-stream',
+          contentType: customer.contentType || input.mimeType || 'application/octet-stream',
           sizeBytes: customer.bytes,
+          fileSize: customer.fileSize || customer.bytes,
           storageKey: customer.storageKey,
+          storageProvider: customer.storageProvider,
+          storageBucketType: customer.storageBucketType || 'USER',
+          checksum: customer.checksum,
+          uploadStatus: customer.uploadStatus || 'complete',
           owner: { type: 'kyc', id: input.kycId },
           uploadedBy: input.userId,
           uploadedAt: customer.createdAt ?? new Date(),
@@ -131,10 +138,16 @@ export async function mirrorCustomerFileForReview(input: {
       {
         $set: {
           fileId: input.fileId,
+          ownerId: input.userId,
           name: `${input.name}.${ext}`,
           mimeType,
+          contentType: mimeType,
           sizeBytes: statSync(full).size,
+          fileSize: statSync(full).size,
           storageKey,
+          storageProvider: 'local',
+          storageBucketType: 'USER',
+          uploadStatus: 'complete',
           owner: { type: 'kyc', id: input.kycId },
           uploadedBy: input.userId,
           uploadedAt: new Date(),
@@ -537,10 +550,46 @@ async function listingPhotoDocuments(listing: IListing) {
   return documents;
 }
 
+/** Listing photos are `{ fileId }` rows. Older rows may be a bare id. Never drop an id that is already stored. */
+export function listingPhotoFileIds(listing: { photos?: Array<{ fileId?: string } | string> | null }): string[] {
+  const raw = (listing.photos ?? []) as Array<{ fileId?: string } | string>;
+  const ids = raw
+    .map((photo) => (typeof photo === 'string' ? photo : photo?.fileId || ''))
+    .map((id) => id.trim())
+    .filter(Boolean);
+  return [...new Set(ids)];
+}
+
+/** Copies listing image file ids onto the customer sell order without replacing ids that are already there. */
+async function keepListingPhotos(listing: IListing): Promise<void> {
+  const incoming = listingPhotoFileIds(listing);
+  const order = await OrderModel.findOne({ reference: listing.reference }).select('sell').lean();
+  if (!order) return;
+  const current = (order.sell?.photoFileIds ?? []).filter(Boolean);
+  const merged = [...new Set([...current, ...incoming])];
+  const set: Record<string, unknown> = {};
+  if (!order.sell?.name) {
+    const qty = quantityFromGrams(listing.grams);
+    set['sell.mineralSlug'] = listing.categoryKey || listing.mineralName;
+    set['sell.name'] = listing.mineralName;
+    set['sell.form'] = FORM_LABEL[listing.form] ?? listing.form;
+    set['sell.qty'] = { measure: 'mass', unit: qty.unit, value: qty.value, base: listing.grams, grams: listing.grams };
+  }
+  if (merged.length !== current.length) {
+    set['sell.photoFileIds'] = merged;
+    set['sell.photosReceived'] = merged.length;
+  }
+  if (Object.keys(set).length === 0) return;
+  await OrderModel.updateOne({ reference: listing.reference }, { $set: set });
+}
+
 /** A submitted sell listing is also a customer order, so My Orders follows the same stage index as the desk. */
 async function ensureSellCustomerOrder(listing: IListing): Promise<void> {
   const existing = await OrderModel.findOne({ reference: listing.reference }).select('_id').lean();
-  if (existing) return;
+  if (existing) {
+    await keepListingPhotos(listing);
+    return;
+  }
   const admin = await Order.findOne({ orderId: listing.reference }).select('stage stageLog priceConfirmedAt value').lean();
   const stageName = (admin?.stage as OrderStage | undefined) ?? stageForListing(listing.status);
   const idx = Math.max(0, ORDER_STAGES.indexOf(stageName));
@@ -564,6 +613,8 @@ async function ensureSellCustomerOrder(listing: IListing): Promise<void> {
     ? { amountMinor: admin!.value.amountMinor as number, currency }
     : { amountMinor: 0, currency };
   const zero = { amountMinor: 0, currency };
+  const photoFileIds = listingPhotoFileIds(listing);
+  const qty = quantityFromGrams(listing.grams);
   try {
   await OrderModel.create({
     reference: listing.reference,
@@ -595,11 +646,22 @@ async function ensureSellCustomerOrder(listing: IListing): Promise<void> {
       streetAddress: listing.verificationAddress?.streetAddress,
     },
     documents: docsFor('sell').map((doc) => ({ _id: opaqueId('doc'), ...doc })),
+    sell: {
+      mineralSlug: listing.categoryKey || listing.mineralName,
+      name: listing.mineralName,
+      form: FORM_LABEL[listing.form] ?? listing.form,
+      qty: { measure: 'mass', unit: qty.unit, value: qty.value, base: listing.grams, grams: listing.grams },
+      photoFileIds,
+      photosReceived: photoFileIds.length,
+    },
     settlementKey: `listing:${listing._id}`,
     version: 0,
   });
   } catch (err) {
-    if (typeof err === 'object' && err !== null && (err as { code?: number }).code === 11000) return;
+    if (typeof err === 'object' && err !== null && (err as { code?: number }).code === 11000) {
+      await keepListingPhotos(listing);
+      return;
+    }
     throw err;
   }
 }
@@ -631,16 +693,17 @@ export async function projectCustomerListing(listing: IListing): Promise<void> {
   };
   const existing = await Order.findOne({ orderId: listing.reference }).select('documents priceConfirmedAt paymentStatus').lean();
   if (existing) {
-    await Order.updateOne(
-      { orderId: listing.reference },
-      {
-        $set: {
-          ...commercial,
-          status: adminOrderStatus(listing.status),
-          ...((existing.documents ?? []).length === 0 && documents.length ? { documents } : {}),
-        },
-      },
-    );
+    const have = new Set((existing.documents ?? []).map((doc: { fileId?: string }) => doc.fileId).filter(Boolean));
+    const missingPhotos = documents.filter((doc) => doc.fileId && !have.has(doc.fileId));
+    const set: Record<string, unknown> = {
+      ...commercial,
+      status: adminOrderStatus(listing.status),
+    };
+    if ((existing.documents ?? []).length === 0 && documents.length) set.documents = documents;
+    await Order.updateOne({ orderId: listing.reference }, { $set: set });
+    if ((existing.documents ?? []).length > 0 && missingPhotos.length) {
+      await Order.updateOne({ orderId: listing.reference }, { $push: { documents: { $each: missingPhotos } } });
+    }
     const locked = Boolean(existing.priceConfirmedAt) || existing.paymentStatus === 'released';
     if (!locked) {
       await Order.updateOne(
