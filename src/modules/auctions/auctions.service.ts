@@ -13,6 +13,8 @@ import { productCatalogImage } from '../catalog/product.mapper.js';
 import { recordAudit } from '../audit/audit.service.js';
 import { notifyUser } from '../notifications/notifications.service.js';
 import { ordersService } from '../orders/orders.service.js';
+import { v2DocumentsService } from '../documents/v2.documents.service.js';
+import { IssuedDocumentModel } from '../../models/workflow.model.js';
 import { sameActorId } from './auction-ids.js';
 import { auctionErrors, auctionMachine, bidderLabel, effectiveState, extendedCloseTime, nextValidBidMinor, reserveMet } from './auction.rules.js';
 import type { EffectiveState } from './auction.rules.js';
@@ -82,6 +84,37 @@ const MAX_AUTOBID_STEPS = 60;
 
 type CloseActor = { staffId: string; name: string } | null;
 type LeadingBid = { bidId: string; bidderId: string; amountMinor: number; placedAt: Date };
+
+/** Issues the auction result certificate once the settlement order exists. Idempotent per order. */
+async function issueAuctionResultCertificate(a: IAuction, actor?: CloseActor): Promise<void> {
+  const orderId = a.outcome?.settlementOrderId;
+  if (!orderId || a.outcome?.result !== 'sold') return;
+  const existing = await IssuedDocumentModel.findOne({
+    type: 'auction_result',
+    'entity.type': 'order',
+    'entity.id': orderId,
+    status: { $in: ['issued', 'processing'] },
+  })
+    .select('_id')
+    .lean();
+  if (existing) return;
+  await v2DocumentsService.issueFromOrder({
+    orderId,
+    type: 'auction_result',
+    userId: a.outcome?.winnerId,
+    actor: actor
+      ? { kind: 'staff', id: actor.staffId, name: actor.name }
+      : { kind: 'system', id: 'auction-finalize' },
+    data: {
+      auctionId: a._id,
+      auctionRef: a.reference,
+      auctionName: a.name,
+      winningMinor: a.outcome?.winningMinor ?? a.highest?.amountMinor ?? null,
+      currency: a.currency,
+      orderRef: a.outcome?.settlementOrderRef,
+    },
+  });
+}
 
 function moneyText(amountMinor: number | undefined, currency: string): string {
   if (amountMinor == null) return '';
@@ -261,6 +294,9 @@ export const auctionsService = {
     if (a.outcome?.result !== 'sold' || !a.outcome.winnerId) return a;
     if (a.outcome.settlementOrderId) {
       await ordersService.ensureAuctionSettlementWorkflow(a.outcome.settlementOrderId);
+      await issueAuctionResultCertificate(a).catch((err) =>
+        logger.error({ err, auctionId: a._id }, 'Auction result certificate issue failed'),
+      );
       return a;
     }
     const amountMinor = a.outcome.winningMinor ?? a.highest?.amountMinor;
@@ -279,6 +315,9 @@ export const auctionsService = {
       { _id: a._id, 'outcome.settlementOrderId': { $exists: false } },
       { $set: { 'outcome.settlementOrderId': order._id, 'outcome.settlementOrderRef': order.reference } },
     )) ?? (await repo.findById(a._id)) ?? a;
+    await issueAuctionResultCertificate(final).catch((err) =>
+      logger.error({ err, auctionId: a._id }, 'Auction result certificate issue failed'),
+    );
     return final;
   },
 

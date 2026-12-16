@@ -4,8 +4,9 @@ import { FileModel } from '../../../models/file.model.js';
 import type { IFileObject } from '../../../models/file.model.js';
 import { KycDocumentModel } from '../../kyc/kyc.model.js';
 import { isKycStorageKey } from '../../storage/buckets.js';
-import { openStoredObject, storedObjectReadable } from '../../storage/object-store.js';
+import { openStoredObject, storedObjectReadable, storedObjectReady } from '../../storage/object-store.js';
 import { absoluteStoragePath, openStoredFile } from '../../storage/storage.service.js';
+import { loadEnv } from '../../../config/env.js';
 import { existsSync } from 'node:fs';
 
 const EXT_BY_MIME: Record<string, string> = {
@@ -26,6 +27,14 @@ export function storageKeyReady(storageKey: string | undefined | null): boolean 
 
 async function readableCopy(file: IFileObject | null | undefined): Promise<IFileObject | null> {
   if (!file) return null;
+  // Completed S3 uploads are ready without a per-file HEAD. Console polls were HEADing every
+  // sell/KYC object on every refresh, which slowed the admin API and falsely marked files unavailable.
+  // Trust completed rows even when storageProvider was not backfilled on older uploads.
+  if (storedObjectReady(file) && file.storageProvider === 's3') return file;
+  if (file.storageKey && file.bytes > 0 && !file.deletedAt && file.uploadStatus !== 'failed' && file.uploadStatus !== 'pending'
+    && (file.storageProvider === 's3' || loadEnv().STORAGE_DRIVER === 's3')) {
+    return file;
+  }
   if (await storedObjectReadable(file)) return file;
   if (!file.checksum || !file.ownerId || !(file.bytes > 0)) return null;
   const siblings = await FileModel.find({
@@ -36,6 +45,7 @@ async function readableCopy(file: IFileObject | null | undefined): Promise<IFile
     deletedAt: null,
   }).lean();
   for (const sibling of siblings) {
+    if (storedObjectReady(sibling) && sibling.storageProvider === 's3') return sibling;
     if (await storedObjectReadable(sibling)) return sibling;
   }
   return null;

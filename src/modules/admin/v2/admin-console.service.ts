@@ -42,6 +42,7 @@ import { describeAdminFiles } from './admin-files.service.js';
 import { StaffModel } from '../../staff/staff.model.js';
 import { UserModel } from '../../users/user.model.js';
 import { userRepository } from '../../users/user.repository.js';
+import { expireStaleQuotations } from '../../orders/quotation-expiry.js';
 
 const JOIN_LIMIT = 2000;
 /** Orders the console lists. A deleted order stays in the database with `deletedAt` set. */
@@ -226,8 +227,9 @@ function catalogueQuantity(p: {
       ? canonicalSheetUnit(rawUnit)
       : (p.qty?.unit || (p.availableGrams >= 1000 ? 'kg' : 'g'));
   const storedMin = typeof attrs.minQty === 'number' && Number.isFinite(attrs.minQty) ? attrs.minQty : null;
-  const avail = p.availableGrams > 0 && sheetUnitIsMass(unit)
-    ? gramsToQty(p.availableGrams, unit)
+  // Prefer live grams for mass units — including zero — so stock adjustments are not masked by a stale sheet qty.
+  const avail = sheetUnitIsMass(unit)
+    ? gramsToQty(p.availableGrams || 0, unit)
     : sheetQty != null
       ? sheetQty
       : gramsToQty(p.availableGrams || 0, unit);
@@ -267,6 +269,7 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
   const pageSize = Math.min(100, Math.max(1, Math.floor(input?.pageSize ?? 50) || 50));
   const skip = (page - 1) * pageSize;
   await repairPackedSheetQuantities();
+  await expireStaleQuotations();
   const [
     orders,
     users,
@@ -652,6 +655,7 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
         status: q.status === 'accepted' ? 'accepted'
           : q.status === 'declined' ? 'declined'
           : q.status === 'replaced' ? 'replaced'
+          : q.status === 'expired' ? 'expired'
           : 'issued',
       })),
       hist,
@@ -932,7 +936,8 @@ export async function buildAdminConsole(input?: { page?: number; pageSize?: numb
       status: review === 'verified' ? 'ok' : review === 'rejected' || d.flag ? 'flagged' : 'submitted',
       note: d.flag?.message || d.review?.reason || '',
       fileId: d.fileId || '',
-      mimeType: ready ? (stored?.contentType || d.mimeType || '') : '',
+      mimeType: ready ? (stored?.contentType || d.mimeType || '') : (stored?.contentType || d.mimeType || ''),
+      // Prefer the readiness URL; when HEAD falsely failed, the dashboard still opens via fileId.
       url: ready && stored?.url ? stored.url : '',
       availability: ready ? 'ready' : 'unavailable',
     });

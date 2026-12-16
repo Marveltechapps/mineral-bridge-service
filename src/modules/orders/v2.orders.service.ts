@@ -12,6 +12,7 @@ import { userRepository } from '../users/user.repository.js';
 import { hasRole } from '../users/user.service.js';
 import { advanceWorkflow, assertCurrent, startWorkflow } from '../workflow/workflow.service.js';
 import type { WorkflowDefinitionId } from '../workflow/workflow.definitions.js';
+import { expireStaleQuotations } from './quotation-expiry.js';
 
 const zeroMoney = (currency = 'USD') => ({
   amountMinor: 0,
@@ -424,13 +425,16 @@ export const v2OrdersService = {
       (await OrderModel.findOne({ reference: ref, userId, deletedAt: { $exists: false } }).lean<IOrder>()) ??
       (await OrderModel.findOne({ _id: ref, userId, deletedAt: { $exists: false } }).lean<IOrder>());
     if (!order) throw notFound('order/not-found', 'Order not found');
+    await expireStaleQuotations({ orderId: order._id });
+    const fresh =
+      (await OrderModel.findOne({ _id: order._id, userId, deletedAt: { $exists: false } }).lean<IOrder>()) ?? order;
     const detail = {
-      ...toOrderDetail(order),
-      priceVariations: (order.priceVariations ?? []).map(toPriceVariation),
+      ...toOrderDetail(fresh),
+      priceVariations: (fresh.priceVariations ?? []).map(toPriceVariation),
     };
     const quotation =
-      (await QuotationModel.findOne({ orderId: order._id, status: 'issued' }).sort({ rev: -1 }).lean()) ??
-      (await QuotationModel.findOne({ orderId: order._id }).sort({ rev: -1 }).lean());
+      (await QuotationModel.findOne({ orderId: fresh._id, status: 'issued' }).sort({ rev: -1 }).lean()) ??
+      (await QuotationModel.findOne({ orderId: fresh._id }).sort({ rev: -1 }).lean());
     if (!quotation) return detail;
     return {
       ...detail,
@@ -480,13 +484,26 @@ export const v2OrdersService = {
     );
     if (order.hold?.type) throw conflict('step/held', 'Order is on hold.');
 
+    await expireStaleQuotations({ orderId: order._id });
     const q = await QuotationModel.findOne({
       orderId: order._id,
       number: input.quotationNumber,
       status: 'issued',
     }).lean();
-    if (!q) throw conflict('quotation/not-current', 'Quotation is not the current issued quote.');
+    if (!q) {
+      const expired = await QuotationModel.findOne({
+        orderId: order._id,
+        number: input.quotationNumber,
+        status: 'expired',
+      }).lean();
+      if (expired) {
+        const { AppError } = await import('../../common/errors/app-error.js');
+        throw new AppError({ status: 410, code: 'quotation/expired', message: 'Quotation has expired.' });
+      }
+      throw conflict('quotation/not-current', 'Quotation is not the current issued quote.');
+    }
     if (q.validUntil.getTime() <= Date.now()) {
+      await expireStaleQuotations({ orderId: order._id });
       const { AppError } = await import('../../common/errors/app-error.js');
       throw new AppError({ status: 410, code: 'quotation/expired', message: 'Quotation has expired.' });
     }
@@ -566,10 +583,11 @@ export const v2OrdersService = {
     if (!order.workflow || order.workflow.stepKey !== 'quoteOk') {
       throw conflict('step/invalid', 'Order is not awaiting quotation decision.');
     }
+    await expireStaleQuotations({ orderId: order._id });
     const q = await QuotationModel.findOne({
       orderId: order._id,
       number: input.quotationNumber,
-      status: 'issued',
+      status: { $in: ['issued', 'expired'] },
     }).lean();
     if (!q) throw conflict('quotation/not-current', 'Quotation is not the current issued quote.');
 

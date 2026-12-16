@@ -8,6 +8,7 @@ import { apiBaseFromRequest, createSignedUrl } from '../../common/storage/signed
 import { asyncHandler } from '../../common/utils/async-handler.js';
 import { FileModel } from '../../models/file.model.js';
 import { getUserContext, requireUser } from '../auth/auth.middleware.js';
+import { sniffMime } from '../kyc/kyc.file-store.js';
 import {
   MAX_UPLOAD_BYTES,
   normalizeUploadPurpose,
@@ -59,7 +60,18 @@ export function createV2FilesRouter(): Router {
       const file = req.file;
       if (!file) throw unprocessable('Send a file in the `file` field.', { file: 'Required' });
 
-      const contentType = (file.mimetype || 'application/octet-stream').split(';')[0]!;
+      // Browsers and mobile pickers often omit MIME or send application/octet-stream / HEIC.
+      // Trust sniffed JPEG/PNG/WebP/PDF bytes so sell photos still land in S3_BUCKET_USER.
+      let contentType = (file.mimetype || 'application/octet-stream').split(';')[0]!.trim().toLowerCase();
+      if (
+        !contentType ||
+        contentType === 'application/octet-stream' ||
+        contentType === 'image/heic' ||
+        contentType === 'image/heif'
+      ) {
+        const sniffed = sniffMime(file.buffer);
+        if (sniffed) contentType = sniffed;
+      }
       const target = await uploadsService.createTarget(user.id, {
         purpose,
         filename: file.originalname || 'upload.bin',
@@ -99,7 +111,7 @@ export function createV2FilesRouter(): Router {
       if (f.bytes === 0) throw conflict('file/scan-pending', 'File upload is incomplete.');
       if (f.scan?.status === 'pending') throw conflict('file/scan-pending', 'File is still being scanned.');
       if (f.scan?.status === 'infected') throw forbidden('file/infected', 'File failed security scan.');
-      const ttl = f.purpose === 'kyc' ? 120 : 900;
+      const ttl = f.purpose === 'kyc' ? 900 : 900;
       const signed = createSignedUrl('file', fileId, ttl, apiBaseFromRequest(req));
       res.status(200).json({
         url: signed.url,

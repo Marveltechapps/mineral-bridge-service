@@ -401,7 +401,15 @@ export async function adjustLotStock(
   if (after < 0) throw conflict('lot/insufficient-stock', 'You cannot remove more than the quantity available.', { details: { availableGrams: before } });
   if (after === before) throw unprocessable('That leaves the stock unchanged.', { avail: 'No change' });
 
-  const set: Record<string, unknown> = { availableGrams: after };
+  const displayUnit = input.unit ?? unit;
+  const per = gramsPer(displayUnit);
+  const availQty = +(after / per).toFixed(6);
+  const set: Record<string, unknown> = {
+    availableGrams: after,
+    'attributes.availableQty': availQty,
+    'attributes.unit': displayUnit,
+    'qty.unit': displayUnit,
+  };
   if (lot.qty) set['qty.base'] = after * 1000;
   let status = lot.status;
   if (after === 0 && lot.status === 'active') status = 'sold';
@@ -411,10 +419,9 @@ export async function adjustLotStock(
   const res = await ProductModel.updateOne({ _id: lot._id, availableGrams: before }, { $set: set, $inc: { version: 1 } });
   if (res.modifiedCount !== 1) throw conflict('lot/stock-changed', 'The stock changed while you were editing. Refresh and try again.');
 
-  const per = gramsPer(unit);
   await audit(staff, 'Stock adjusted', lot, {
     before: { availableGrams: before },
-    after: { availableGrams: after, deltaGrams: after - before, delta: +((after - before) / per).toFixed(6), unit, kind, status },
+    after: { availableGrams: after, deltaGrams: after - before, delta: +((after - before) / per).toFixed(6), unit: displayUnit, kind, status },
     reason,
   });
   return {
@@ -422,8 +429,8 @@ export async function adjustLotStock(
     availableGrams: after,
     previousGrams: before,
     deltaGrams: after - before,
-    avail: +(after / per).toFixed(6),
-    unit,
+    avail: availQty,
+    unit: displayUnit,
     status,
     reason,
   };

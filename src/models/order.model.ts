@@ -25,7 +25,7 @@ export type OrderSourceKind =
   | 'app_sell_form'
   | 'admin';
 export type WorkflowOwner = 'customer' | 'platform' | 'logistics' | 'inspector';
-export type HoldType = 'declined' | 'discrepancy' | 'refund' | 'changes' | 'clarify';
+export type HoldType = 'declined' | 'expired' | 'discrepancy' | 'refund' | 'changes' | 'clarify';
 
 export interface IOrderLine {
   productId?: string;
@@ -259,7 +259,7 @@ export const OrderModel = defineModel<IOrder>(
       enteredAt: Date,
     },
     hold: {
-      type: { type: String, enum: ['declined', 'discrepancy', 'refund', 'changes', 'clarify'] },
+      type: { type: String, enum: ['declined', 'expired', 'discrepancy', 'refund', 'changes', 'clarify'] },
       owner: String,
       role: String,
       reason: String,

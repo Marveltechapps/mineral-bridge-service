@@ -275,8 +275,9 @@ export const adminV2OrdersService = {
     assertOrderVersion(order, input.version);
     const wf = workflowStateFromOrder(order);
     const reissueQuote = input.stepKey === 'quote' && wf.current.key === 'quoteOk';
-    const reissueAfterDecline = reissueQuote && order.hold?.type === 'declined';
-    if (order.hold?.type && !reissueAfterDecline) {
+    const reissueAfterHold =
+      reissueQuote && (order.hold?.type === 'declined' || order.hold?.type === 'expired');
+    if (order.hold?.type && !reissueAfterHold) {
       throw conflict('step/hold', 'Clear the hold before advancing.');
     }
     if (!reissueQuote) assertCurrent(wf, input.stepKey);
@@ -347,7 +348,7 @@ export const adminV2OrdersService = {
         await QuotationModel.updateMany({ orderId: order._id, status: 'issued' }, { $set: { status: 'replaced' } });
         const rev = (await QuotationModel.countDocuments({ orderId: order._id })) + 1;
         const number = `Q-${order.reference.replace(/\D/g, '').slice(-5)}${rev > 1 ? `-R${rev}` : ''}`;
-        const validDays = Number(data.validDays ?? (data.validHours != null ? Number(data.validHours) / 24 : 3)) || 3;
+        const validDays = Number(data.validDays ?? (data.validHours != null ? Number(data.validHours) / 24 : 7)) || 7;
         await QuotationModel.create({
           orderId: order._id,
           number,
@@ -374,7 +375,7 @@ export const adminV2OrdersService = {
           note: input.note ?? 'Quotation issued',
           version: input.version,
           extraSet: { 'pricing.quotedTotal': money(totalMinor) },
-          clearHold: reissueAfterDecline,
+          clearHold: reissueAfterHold,
         });
         void notifyUser(order.userId, {
           event: 'quotation.issued',
