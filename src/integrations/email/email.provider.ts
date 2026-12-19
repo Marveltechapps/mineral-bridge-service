@@ -1,3 +1,4 @@
+import { lookup } from 'node:dns/promises';
 import { AppError } from '../../common/errors/app-error.js';
 import { loadEnv } from '../../config/env.js';
 import { logger } from '../../config/logger.js';
@@ -93,6 +94,7 @@ export class SmtpEmailProvider implements EmailProvider {
     if (this.transport) return this.transport;
     const { host, port, user, pass } = this.config;
     if (!host || !port) throw this.unavailable('SMTP_HOST / SMTP_PORT not configured');
+    if (!user || !pass) throw this.unavailable('SMTP_USER / SMTP_PASS not configured');
     const moduleName = 'nodemailer';
     let nodemailer: {
       createTransport(opts: Record<string, unknown>): {
@@ -105,12 +107,20 @@ export class SmtpEmailProvider implements EmailProvider {
     } catch {
       throw this.unavailable('nodemailer is not installed');
     }
+    // Hosted machines often advertise IPv6 that cannot reach Gmail. Prefer IPv4 and keep TLS on the real hostname.
+    let connectHost = host;
+    try {
+      connectHost = (await lookup(host, { family: 4 })).address;
+    } catch (err) {
+      logger.warn({ host, err: err instanceof Error ? err.message : 'lookup failed' }, 'SMTP IPv4 lookup failed; using hostname');
+    }
     this.transport = nodemailer.createTransport({
-      host,
+      host: connectHost,
       port,
       secure: port === 465,
       requireTLS: port === 587,
-      auth: user && pass ? { user, pass } : undefined,
+      auth: { user, pass: pass.replace(/\s+/g, '') },
+      tls: { servername: host },
       connectionTimeout: 15_000,
       greetingTimeout: 15_000,
       socketTimeout: 20_000,
@@ -130,7 +140,10 @@ export class SmtpEmailProvider implements EmailProvider {
       })) as { messageId?: string };
       return { providerMessageId: info.messageId };
     } catch (err) {
-      logger.error({ err: err instanceof Error ? err.name : 'error' }, 'SMTP send failed');
+      logger.error(
+        { err: err instanceof Error ? err.message : 'error', code: err && typeof err === 'object' && 'code' in err ? (err as { code?: string }).code : undefined },
+        'SMTP send failed',
+      );
       throw this.unavailable('send failed');
     }
   }
@@ -222,8 +235,8 @@ export function createEmailProvider(): EmailProvider {
     return new SmtpEmailProvider({
       host: env.SMTP_HOST,
       port: env.SMTP_PORT,
-      user: env.SMTP_USER,
-      pass: env.SMTP_PASS,
+      user: env.SMTP_USER?.trim(),
+      pass: env.SMTP_PASS?.trim(),
       from: env.EMAIL_FROM,
     });
   }
@@ -239,7 +252,7 @@ export function createEmailProvider(): EmailProvider {
 /** True when this process can attempt an email code. Fake is limited to non-production. */
 export function isEmailDeliveryConfigured(env = loadEnv()): boolean {
   if (env.EMAIL_PROVIDER === 'resend') return Boolean(env.RESEND_API_KEY);
-  if (env.EMAIL_PROVIDER === 'smtp') return Boolean(env.SMTP_HOST && env.SMTP_PORT);
+  if (env.EMAIL_PROVIDER === 'smtp') return Boolean(env.SMTP_HOST && env.SMTP_PORT && env.SMTP_USER && env.SMTP_PASS);
   if (env.EMAIL_PROVIDER === 'fake') return env.NODE_ENV !== 'production';
   return false;
 }

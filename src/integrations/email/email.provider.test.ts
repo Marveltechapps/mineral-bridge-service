@@ -44,6 +44,14 @@ describe('SmtpEmailProvider', () => {
       code: 'email/provider-unavailable',
     });
   });
+
+  it('throws 503 email/provider-unavailable without SMTP credentials', async () => {
+    const p = new SmtpEmailProvider({ host: 'smtp.gmail.com', port: 587, from: 'no-reply@mineralbridge.test' });
+    await expect(p.send({ to: 'a@x.com', subject: 's', text: 't' })).rejects.toMatchObject({
+      status: 503,
+      code: 'email/provider-unavailable',
+    });
+  });
 });
 
 describe('ResendEmailProvider', () => {

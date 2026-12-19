@@ -110,6 +110,12 @@ export function assertProductionConfig(env: Env): void {
     if (!env.S3_BUCKET_USER || !env.S3_BUCKET_ADMIN || !env.S3_REGION) {
       failures.push('S3_BUCKET_USER, S3_BUCKET_ADMIN and AWS_REGION are required in production.');
     }
+    if (env.EMAIL_PROVIDER === 'smtp' && (!env.SMTP_HOST || !env.SMTP_PORT || !env.SMTP_USER || !env.SMTP_PASS)) {
+      failures.push('SMTP_HOST, SMTP_PORT, SMTP_USER and SMTP_PASS are required when EMAIL_PROVIDER=smtp.');
+    }
+    if (env.EMAIL_PROVIDER === 'resend' && !env.RESEND_API_KEY) {
+      failures.push('RESEND_API_KEY is required when EMAIL_PROVIDER=resend.');
+    }
   }
   if (failures.length) {
     throw new Error(`Refusing to start in production:\n${failures.map((f) => `- ${f}`).join('\n')}`);
